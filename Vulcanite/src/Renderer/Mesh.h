@@ -10,8 +10,9 @@
 namespace Vulcanite {
 	
 	struct Vertex {
-		glm::vec2 m_Pos;
-		glm::vec3 m_Color;
+		glm::vec2 Pos;
+		glm::vec3 Color;
+		glm::vec2 UV;
 	};
 
 	class Mesh {

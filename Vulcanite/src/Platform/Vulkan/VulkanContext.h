@@ -7,7 +7,8 @@
 // 必须在包含 glfw3.h 之前定义,glfw3.h 才会声明 Vulkan 相关函数(glfwCreateWindowSurface 等)
 #define GLFW_INCLUDE_VULKAN
 #include <GLFW/glfw3.h>
-#include <vulkan/vulkan.h>
+
+#include "Platform/Vulkan/VulkanCommon.h"
 
 #include "Core/Base.h"
 
@@ -36,8 +37,8 @@ namespace Vulcanite {
 		// 顶点用**字节偏移**定位(不假设 stride),因此不同顶点布局可以共存;
 		// outVertexByteOffset / outFirstIndex 供 vkCmdBindVertexBuffers 与 vkCmdDrawIndexed 使用。
 		// 返回 false 表示容量不足(本次未写入)。
-		bool AppendDynamicGeometry(const void* vertexData, VkDeviceSize vertexBytes,
-			const void* indexData, VkDeviceSize indexBytes,
+		bool AppendDynamicGeometry(const void* vertexData, vk::DeviceSize vertexBytes,
+			const void* indexData, vk::DeviceSize indexBytes,
 			uint32_t& outVertexByteOffset, uint32_t& outFirstIndex);
 
 		void SetUniBufferObject(const UniformBufferObject& uniBufferObject);
@@ -47,14 +48,28 @@ namespace Vulcanite {
 		void ClearDrawCommands();
 		const std::vector<DrawCommand>& GetDrawCommands() const;
 
-		VkBuffer GetDynamicVertexBuffer() const;
-		VkBuffer GetDynamicIndexBuffer() const;
+		// ===== 借用句柄:返回裸句柄,所有权仍在上下文 =====
+		vk::Buffer GetDynamicVertexBuffer() const;
+		vk::Buffer GetDynamicIndexBuffer() const;
 
-		VkDevice GetDevice() const;
-		VkRenderPass GetRenderPass() const;
-		VkCommandBuffer GetCurrentCommandBuffer() const;
+		vk::Device GetDevice() const;
+		vk::RenderPass GetRenderPass() const;
+		vk::CommandBuffer GetCurrentCommandBuffer() const;
 
+		// ===== 拥有者引用:仅供 VulkanPipeline 用 RAII 创建构造创建自己的对象 =====
+		// 注意返回的是引用:调用方不得保存,也不得据此销毁设备。
+		const vk::raii::Device& GetDeviceRaii() const { return m_Device; }
+		const vk::raii::PhysicalDevice& GetPhysicalDeviceRaii() const { return m_PhysicalDevice; }
+		const vk::raii::CommandPool& GetCommandPoolRaii() const { return m_CommandPool; }
+		vk::raii::Queue& GetGraphicsQueue() { return m_GraphicsQueue; }
 		static VulkanContext* Get();
+
+		// 描述符布局:唯一真相,管线只引用不创建
+		const vk::raii::DescriptorSetLayout& GetFrameDescriptorSetLayout() const { return m_FrameDescriptorSetLayout; }
+		const vk::raii::DescriptorSetLayout& GetMaterialDescriptorSetLayout() const { return m_MaterialDescriptorSetLayout; }
+
+		// 材质 set 分配(从共享池里取)
+		vk::raii::DescriptorSet CreateMaterialDescriptorSet();
 	private:
 		struct QueueFamilyIndices {
 			std::optional<uint32_t> graphicsFamily;
@@ -65,30 +80,30 @@ namespace Vulcanite {
 		};
 
 		struct SwapChainSupportDetails {
-			VkSurfaceCapabilitiesKHR capabilities;
-			std::vector<VkSurfaceFormatKHR> formats;
-			std::vector<VkPresentModeKHR> presentModes;
+			vk::SurfaceCapabilitiesKHR capabilities;
+			std::vector<vk::SurfaceFormatKHR> formats;
+			std::vector<vk::PresentModeKHR> presentModes;
 		};
 
 		void CreateInstance();
 		bool CheckValidationLayerSupport() const;
 		std::vector<const char*> GetRequiredExtensions() const;
 		void SetupDebugMessenger();
-		void PopulateDebugMessengerCreateInfo(VkDebugUtilsMessengerCreateInfoEXT& createInfo);
+		void PopulateDebugMessengerCreateInfo(vk::DebugUtilsMessengerCreateInfoEXT& createInfo);
 		void CreateSurface();
 
 		void PickPhysicalDevice();
 		void CreateLogicalDevice();
-		bool IsDeviceSuitable(VkPhysicalDevice device);
-		bool CheckDeviceExtensionSupport(VkPhysicalDevice device);
+		bool IsDeviceSuitable(const vk::raii::PhysicalDevice& device);
+		bool CheckDeviceExtensionSupport(const vk::raii::PhysicalDevice& device);
 
-		QueueFamilyIndices FindQueueFamilies(VkPhysicalDevice device);
+		QueueFamilyIndices FindQueueFamilies(const vk::raii::PhysicalDevice& device);
 
 		void CreateSwapChain();
-		VkSurfaceFormatKHR ChooseSwapSurfaceFormat(const std::vector<VkSurfaceFormatKHR>& availableFormats);
-		SwapChainSupportDetails QuerySwapChainSupport(VkPhysicalDevice physicalDevice);
-		VkPresentModeKHR ChooseSwapPresentMode(const std::vector<VkPresentModeKHR>& availablePresentModes);
-		VkExtent2D ChooseSwapExtent(const VkSurfaceCapabilitiesKHR& capabilities);
+		vk::SurfaceFormatKHR ChooseSwapSurfaceFormat(const std::vector<vk::SurfaceFormatKHR>& availableFormats);
+		SwapChainSupportDetails QuerySwapChainSupport(const vk::raii::PhysicalDevice& physicalDevice);
+		vk::PresentModeKHR ChooseSwapPresentMode(const std::vector<vk::PresentModeKHR>& availablePresentModes);
+		vk::Extent2D ChooseSwapExtent(const vk::SurfaceCapabilitiesKHR& capabilities);
 		void CleanupSwapChain();
 
 		void CreateImageViews();
@@ -97,15 +112,13 @@ namespace Vulcanite {
 		// 帧级描述符布局(binding 0 = 相机 UBO):由上下文拥有,与管线解耦。
 		// 必须与 PipelineSpe::DefaultFrameBindings() 定义一致,两者才能共用同一份描述符集。
 		void CreateFrameDescriptorSetLayout();
+		void CreateMaterialDescriptorSetLayout();
 
 		void CreateCommandPool();
 
 		void CreateFramebuffers();
 		void CreateUniformBuffers();
-		void CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
-			VkMemoryPropertyFlags properties, VkBuffer& buffer, VkDeviceMemory& bufferMemory);
-		void CopyBuffer(VkBuffer srcBuffer, VkBuffer dstBuffer, VkDeviceSize size);
-		uint32_t FindMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties);
+		void CopyBuffer(vk::Buffer srcBuffer, vk::Buffer dstBuffer, vk::DeviceSize size);
 
 		void CreateDescriptorPool();
 		void CreateDescriptorSets();
@@ -117,80 +130,87 @@ namespace Vulcanite {
 		void DestroyDynamicBuffers();
 
 		void UpdateUniformBuffer(uint32_t currentImage);
-		void RecordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t imageIndex);
+		void RecordCommandBuffer(vk::CommandBuffer commandBuffer, uint32_t imageIndex);
 		void DrawFrame();
 
-		static VkResult CreateDebugUtilsMessengerEXT(
-			VkInstance instance,
-			const VkDebugUtilsMessengerCreateInfoEXT* pCreateInfo,
-			const VkAllocationCallbacks* pAllocator,
-			VkDebugUtilsMessengerEXT* pDebugMessenger);
-		static void DestroyDebugUtilsMessengerEXT(
-			VkInstance instance,
-			const VkDebugUtilsMessengerEXT debugMessenger,
-			const VkAllocationCallbacks* pAllocator);
+		// 调试回调:签名必须与 PFN_vkDebugUtilsMessengerCallbackEXT 完全一致
 		static VKAPI_ATTR VkBool32 VKAPI_CALL DebugCallback(
 			VkDebugUtilsMessageSeverityFlagBitsEXT messageSeverity,
 			VkDebugUtilsMessageTypeFlagsEXT messageType,
 			const VkDebugUtilsMessengerCallbackDataEXT* pCallBackData,
 			void* pUserData);
 
+		// ============================================================================
+		//  成员声明顺序 = 析构逆序(后声明的先销毁),依赖顺序已按下面顺序排好:
+		//    m_Context(分发器,非资源)→ Instance → DebugMessenger → Surface →
+		//    PhysicalDevice → Device → 各种 device 子资源;
+		//    m_CommandPool 必须在 m_CommandBuffers 之前(command buffer 析构时
+		//    vkFreeCommandBuffers 要用 pool);m_DescriptorPool 必须在 m_DescriptorSets 之前;
+		//    顶点/索引缓冲必须在各自的 DeviceMemory 之后声明(buffer 要先于 memory 销毁)。
+		// ============================================================================
 		GLFWwindow* m_WindowHandle;
-		VkInstance m_Instance;
-		VkDebugUtilsMessengerEXT m_DebugMessenger;
-		VkSurfaceKHR m_Surface;
-		VkPhysicalDevice m_PhysicalDevice = VK_NULL_HANDLE;
-		VkDevice m_Device;
 
-		VkQueue m_GraphicsQueue;
-		VkQueue m_PresentQueue;
+		// 函数指针分发器:DynamicLoader + 变体实例/设备分发器,本身不是 Vulkan 资源
+		vk::raii::Context m_Context;
 
-		VkSwapchainKHR m_SwapChain;
-		std::vector<VkImage> m_SwapChainImage;
-		VkFormat m_SwapChainImageFormat;
-		VkExtent2D m_SwapChainExtent;
-		std::vector<VkImageView> m_SwapChainImageViews;
-		std::vector<VkFramebuffer> m_SwapChainFramebuffers;
+		vk::raii::Instance m_Instance{ nullptr };
+		vk::raii::DebugUtilsMessengerEXT m_DebugMessenger{ nullptr };
+		vk::raii::SurfaceKHR m_Surface{ nullptr };
+		vk::raii::PhysicalDevice m_PhysicalDevice{ nullptr };
+		vk::raii::Device m_Device{ nullptr };
 
-		VkRenderPass m_RenderPass;
+		// 队列不拥有资源(clear() 只置空),仍用 RAII 包装以获得 submit/presentKHR 成员函数
+		vk::raii::Queue m_GraphicsQueue{ nullptr };
+		vk::raii::Queue m_PresentQueue{ nullptr };
+
+		vk::raii::SwapchainKHR m_SwapChain{ nullptr };
+		std::vector<vk::Image> m_SwapChainImage;              // 由交换链拥有,这里只是借用
+		vk::Format m_SwapChainImageFormat = vk::Format::eUndefined;
+		vk::Extent2D m_SwapChainExtent{};
+		std::vector<vk::raii::ImageView> m_SwapChainImageViews;
+		std::vector<vk::raii::Framebuffer> m_SwapChainFramebuffers;
+
+		vk::raii::RenderPass m_RenderPass{ nullptr };
 
 		// 帧级描述符布局:管线只是"引用"同一定义的布局,这里由上下文拥有,
 		// 因此管线可以从上下文里挪走(现在由 Renderer2D 创建并持有)。
-		VkDescriptorSetLayout m_FrameDescriptorSetLayout = VK_NULL_HANDLE;
+		vk::raii::DescriptorSetLayout m_FrameDescriptorSetLayout{ nullptr };
+		vk::raii::DescriptorSetLayout m_MaterialDescriptorSetLayout{ nullptr };
 
-		VkCommandPool m_CommandPool;
+		vk::raii::CommandPool m_CommandPool{ nullptr };
 
-		std::vector<VkBuffer> m_UniformBuffers;
-		std::vector<VkDeviceMemory> m_UniformBuffersMemory;
+		// memory 先声明、buffer 后声明 → 析构时 buffer 先销毁,再释放 memory
+		std::vector<vk::raii::DeviceMemory> m_UniformBuffersMemory;
+		std::vector<vk::raii::Buffer> m_UniformBuffers;
 		std::vector<void*> m_UniformBuffersMapped;
 
-		VkDescriptorPool m_DescriptorPool;
-		std::vector<VkDescriptorSet> m_DescriptorSets;
+		vk::raii::DescriptorPool m_DescriptorPool{ nullptr };
+		std::vector<vk::raii::DescriptorSet> m_DescriptorSets;
 
-		std::vector<VkCommandBuffer> m_CommandBuffers;
-		VkCommandBuffer m_CurrentCommandBuffer = VK_NULL_HANDLE;
+		std::vector<vk::raii::CommandBuffer> m_CommandBuffers;
+		vk::CommandBuffer m_CurrentCommandBuffer{ nullptr };   // 借用:指向 m_CommandBuffers 之一
 
-		std::vector<VkSemaphore> m_ImageAvailableSemaphores;
-		std::vector<VkFence> m_InFlightFences;
+		std::vector<vk::raii::Semaphore> m_ImageAvailableSemaphores;
+		std::vector<vk::raii::Fence> m_InFlightFences;
 
-		std::vector<VkSemaphore> m_RenderFinishedSemaphores;
-		std::vector<VkFence> m_ImagesFlight;
+		std::vector<vk::raii::Semaphore> m_RenderFinishedSemaphores;
+		std::vector<vk::Fence> m_ImagesFlight;                 // 借用:m_InFlightFences 里的句柄
 
 		// ===== 动态批缓冲(每帧一份, host-visible + 常驻映射, CPU 直接 memcpy) =====
 		// 顶点缓冲按"字节竞技场"使用:不假设 stride,任何顶点布局的几何都能依次追加。
-		std::vector<VkBuffer> m_DynamicVertexBuffers;
-		std::vector<VkDeviceMemory> m_DynamicVertexMemory;
+		std::vector<vk::raii::DeviceMemory> m_DynamicVertexMemory;
+		std::vector<vk::raii::Buffer> m_DynamicVertexBuffers;
 		std::vector<void*> m_DynamicVertexMapped;
 
-		std::vector<VkBuffer> m_DynamicIndexBuffers;
-		std::vector<VkDeviceMemory> m_DynamicIndexMemory;
+		std::vector<vk::raii::DeviceMemory> m_DynamicIndexMemory;
+		std::vector<vk::raii::Buffer> m_DynamicIndexBuffers;
 		std::vector<void*> m_DynamicIndexMapped;
 
 		std::vector<uint32_t> m_DynamicVertexBytesUsed;   // 每帧已写入的顶点字节数
 		std::vector<uint32_t> m_DynamicIndexCounts;       // 每帧已写入的索引数
 
-		VkDeviceSize m_DynamicVertexCapacityBytes = 0;
-		VkDeviceSize m_DynamicIndexCapacityBytes = 0;
+		vk::DeviceSize m_DynamicVertexCapacityBytes = 0;
+		vk::DeviceSize m_DynamicIndexCapacityBytes = 0;
 
 		// 本帧的绘制命令列表:Begin 时清空,RecordCommandBuffer 遍历执行
 		std::vector<DrawCommand> m_DrawCommands;
@@ -204,6 +224,7 @@ namespace Vulcanite {
 		UniformBufferObject m_UniBufferObject = {};
 
 		static const int MAX_FRAMES_IN_FLIGHT = 2;
+		static const uint32_t MAX_MATERIALS = 128;
 
 		const std::vector<const char*> m_ValidationLayers = {
 			"VK_LAYER_KHRONOS_validation"
@@ -211,6 +232,10 @@ namespace Vulcanite {
 
 		const std::vector<const char*> m_DeviceExtensions = {
 			VK_KHR_SWAPCHAIN_EXTENSION_NAME
+		};
+
+		const std::vector<const char*> m_RequiredDeviceExtension = {
+			vk::KHRSwapchainExtensionName
 		};
 
 		static VulkanContext* s_Instance;

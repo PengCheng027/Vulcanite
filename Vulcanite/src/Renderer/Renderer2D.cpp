@@ -8,6 +8,7 @@
 #include "Core/VulLog.h"
 #include "Renderer/Mesh.h"
 #include "Renderer/Pipeline.h"
+#include "Renderer/Material.h"
 
 namespace Vulcanite {
 
@@ -15,6 +16,7 @@ namespace Vulcanite {
 	struct Renderer2DBatch {
 		Ref<Mesh> BatchMesh = nullptr;
 		Ref<Pipeline> Pipeline = nullptr;
+		Ref<Material> Material = nullptr;
 	};
 
 	struct Renderer2DData {
@@ -62,7 +64,7 @@ namespace Vulcanite {
 			// 当前批放不下了:先结算这一条批(另一条批不受影响),
 			// 返回后调用方会从空批继续 AppendVertex/AppendIndices。
 			if (batch.BatchMesh->GetVertexCount() > 0 && batch.BatchMesh->GetIndexCount() > 0) {
-				RenderCommand::DrawIndex(*batch.BatchMesh, batch.Pipeline);
+				RenderCommand::DrawIndex(*batch.BatchMesh, batch.Pipeline, batch.Material);
 				batch.BatchMesh->ResetGeometry();
 			}
 		}
@@ -70,9 +72,13 @@ namespace Vulcanite {
 	}
 
 	static void EmitVertex(Renderer2DBatch& batch, const glm::vec2& position, const glm::vec4& color) {
-		batch.BatchMesh->AppendVertex({ position, glm::vec3(color) });
+		batch.BatchMesh->AppendVertex({ position, glm::vec3(color),{0.0f,0.0f} });
 	}
 
+	static void EmitVertex(Renderer2DBatch& batch, const glm::vec2& position, const glm::vec4& color, const glm::vec2& uv) {
+		batch.BatchMesh->AppendVertex({ position,glm::vec3(color),uv });
+	}
+	
 	static void EmitTriangle(Renderer2DBatch& batch, uint32_t a, uint32_t b, uint32_t c) {
 		const uint32_t indices[3] = { a, b, c };
 		batch.BatchMesh->AppendIndices(indices, 3);
@@ -93,7 +99,7 @@ namespace Vulcanite {
 		}
 
 		// 几何已经在网格里了:直接提交这一批,再归零复用
-		RenderCommand::DrawIndex(*batch.BatchMesh, batch.Pipeline);
+		RenderCommand::DrawIndex(*batch.BatchMesh, batch.Pipeline, batch.Material);
 		batch.BatchMesh->ResetGeometry();
 	}
 
@@ -122,7 +128,8 @@ namespace Vulcanite {
 		spec.FragmentShaderPath = "assets/spir_v/shader_base.frag.spv";
 		spec.Layout = BufferLayout{
 			VertexAttribute(ShaderDataType::Float2,"m_Pos"),
-			VertexAttribute(ShaderDataType::Float3,"m_Color")
+			VertexAttribute(ShaderDataType::Float3,"m_Color"),
+			VertexAttribute(ShaderDataType::Float2,"m_UV")
 		};
 		spec.Topology = PrimitiveTopology::TriangleList;
 		spec.Cull = CullMode::Back;
@@ -158,6 +165,9 @@ namespace Vulcanite {
 		// 每帧从默认管线重新开始,避免上一帧切换后的管线"泄漏"到下一帧
 		s_Data.QuadBatch.Pipeline = s_Data.pDefaultPipeline;
 		s_Data.LineBatch.Pipeline = s_Data.pDefaultPipeline;
+
+		s_Data.QuadBatch.Material = nullptr;
+		s_Data.LineBatch.Material = nullptr;
 	}
 
 	void Renderer2D::EndSence() {
@@ -182,12 +192,25 @@ namespace Vulcanite {
 		s_Data.LineBatch.Pipeline = pipeline;
 	}
 
+	void Renderer2D::SetQuadMaterial(const Ref<Material>& material) {
+		if (material == nullptr || material == s_Data.QuadBatch.Material) {
+			return;
+		}
+
+		FlushBatch(s_Data.QuadBatch);
+		s_Data.QuadBatch.Material = material;
+	}
+
 	Ref<Pipeline> Renderer2D::GetQuadPipeline() {
 		return s_Data.QuadBatch.Pipeline;
 	}
 
 	Ref<Pipeline> Renderer2D::GetLinePipeline() {
 		return s_Data.LineBatch.Pipeline;
+	}
+
+	Ref<Material> Renderer2D::GetQuadMaterial() {
+		return s_Data.QuadBatch.Material;
 	}
 
 	void Renderer2D::Flush() {
@@ -197,7 +220,6 @@ namespace Vulcanite {
 	}
 
 	// ===== 图元 =====
-
 	void Renderer2D::DrawQuad(const glm::vec3& position, const glm::vec4& color, const glm::mat4& transform) {
 		Renderer2DBatch& batch = s_Data.QuadBatch;
 		if (!EnsureCapacity(batch, 4, 6)) {
@@ -212,6 +234,26 @@ namespace Vulcanite {
 			glm::vec4 worldPos = transform * s_Data.QuadVertexPositions[i];
 			worldPos += glm::vec4(position, 0.0f);
 			EmitVertex(batch, glm::vec2(worldPos), color);
+		}
+
+		EmitTriangle(batch, base + 0, base + 1, base + 2);
+		EmitTriangle(batch, base + 2, base + 3, base + 0);
+	}
+
+	void Renderer2D::DrawQuadTexture(const glm::vec3& position, const glm::mat4& transform,
+		const glm::vec2& uv0, const glm::vec2& uv1, const glm::vec4& color) {
+		Renderer2DBatch& batch = s_Data.QuadBatch;
+		if (!EnsureCapacity(batch, 4, 6)) {
+			return;
+		}
+
+		const uint32_t base = batch.BatchMesh->GetVertexCount();
+		glm::vec2 texuv[4] = { {uv0.x,uv1.y},{uv1.x,uv1.y},{uv1.x,uv0.y},{uv0.x,uv0.y} };
+
+		for (int i = 0; i < 4; i++) {
+			glm::vec4 worldPos = transform * s_Data.QuadVertexPositions[i];
+			worldPos += glm::vec4(position, 0.0f);
+			EmitVertex(batch, glm::vec2(worldPos), color, texuv[i]);
 		}
 
 		EmitTriangle(batch, base + 0, base + 1, base + 2);

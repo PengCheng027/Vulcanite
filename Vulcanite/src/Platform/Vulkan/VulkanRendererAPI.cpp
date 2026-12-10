@@ -19,22 +19,23 @@ namespace Vulcanite {
 		context->ClearDrawCommands();   // 新的一帧从空命令列表开始
 	}
 
-	void VulkanRendererAPI::DrawIndex(const Mesh& mesh, const Ref<Pipeline>& pipeline) {
+	void VulkanRendererAPI::DrawIndex(const Mesh& mesh, const Ref<Pipeline>& pipeline, const Ref<Material>& material) {
 		const uint32_t vertexCount = mesh.GetVertexCount();
 		const uint32_t indexCount = mesh.GetIndexCount();
 		if (vertexCount == 0 || indexCount == 0) {
 			return;
 		}
 
-		// Mesh 的顶点是固定的 Vertex 布局(位置 + 颜色),按它的 stride 上传
+		// Mesh 的顶点是固定的 Vertex 布局(位置 + 颜色 + UV),按它的 stride 上传
+		// 注意:material 必须一起传下去,否则命令里没有材质 → 录制时不会绑 set 1
 		DrawRaw(mesh.GetVertices().data(),
 			vertexCount * static_cast<uint32_t>(sizeof(Vertex)),
-			mesh.GetIndices().data(), indexCount, pipeline);
+			mesh.GetIndices().data(), indexCount, pipeline, material);
 	}
 
 	void VulkanRendererAPI::DrawRaw(const void* vertexData, uint32_t vertexBytes,
 		const uint32_t* indices, uint32_t indexCount,
-		const Ref<Pipeline>& pipeline) {
+		const Ref<Pipeline>& pipeline, const Ref<Material>& material) {
 		VulkanContext* context = VulkanContext::Get();
 		if (context == nullptr || pipeline == nullptr) {
 			return;
@@ -46,10 +47,11 @@ namespace Vulcanite {
 		DrawCommand command;
 		command.Pipeline = pipeline;
 		command.IndexCount = indexCount;
+		command.Material = material;
 
 		const bool appended = context->AppendDynamicGeometry(
-			vertexData, static_cast<VkDeviceSize>(vertexBytes),
-			indices, static_cast<VkDeviceSize>(indexCount) * sizeof(uint32_t),
+			vertexData, static_cast<vk::DeviceSize>(vertexBytes),
+			indices, static_cast<vk::DeviceSize>(indexCount) * sizeof(uint32_t),
 			command.VertexByteOffset, command.FirstIndex);
 
 		if (!appended) {

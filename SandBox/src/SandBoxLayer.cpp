@@ -56,7 +56,8 @@ namespace Vulcanite {
 		altSpec.FragmentShaderPath = "assets/spir_v/shader_alt.frag.spv";
 		altSpec.Layout = BufferLayout{
 			VertexAttribute(ShaderDataType::Float2, "m_Pos"),
-			VertexAttribute(ShaderDataType::Float3, "m_Color")
+			VertexAttribute(ShaderDataType::Float3, "m_Color"),
+			VertexAttribute(ShaderDataType::Float2, "m_UV")
 		};
 		altSpec.SampleCount = 1;
 
@@ -73,7 +74,8 @@ namespace Vulcanite {
 		posOnlySpec.FragmentShaderPath = "assets/spir_v/shader_posonly.frag.spv";
 		posOnlySpec.Layout = BufferLayout{
 			VertexAttribute(ShaderDataType::Float2, "m_Pos"),
-			VertexAttribute(ShaderDataType::Float3, "m_Color")
+			VertexAttribute(ShaderDataType::Float3, "m_Color"),
+			VertexAttribute(ShaderDataType::Float2, "m_UV")
 		};
 		posOnlySpec.Topology = PrimitiveTopology::LineList;
 		posOnlySpec.SampleCount = 1;
@@ -82,6 +84,24 @@ namespace Vulcanite {
 
 		VULCANITE_CLIENT_INFO("Third pipeline (pos-only layout, stride 8): {0}",
 			m_PosOnlyPipeline != nullptr ? "created" : "FAILED");
+
+		m_Check = Texture2D::Create("assets/textures/checker.png");
+		VULCANITE_CLIENT_INFO("Texture: {0}", m_Check && m_Check->IsLoaded() ? "loaded" : "FAILED");
+
+		PipelineSpe texSpec;
+		texSpec.VertexShaderPath = "assets/spir_v/shader_texture.vert.spv";
+		texSpec.FragmentShaderPath = "assets/spir_v/shader_texture.frag.spv";
+		texSpec.Layout = BufferLayout{
+			VertexAttribute(ShaderDataType::Float2,"m_Pos"),
+			VertexAttribute(ShaderDataType::Float3,"m_Color"),
+			VertexAttribute(ShaderDataType::Float2,"m_UV")
+		};
+
+		texSpec.Bindings = PipelineSpe::TexturedBindings();
+		m_TexturePipeline = Pipeline::CreatePipeline(texSpec);
+
+		m_SpriteMaterial = Material::Create("Sprite");
+		m_SpriteMaterial->SetTexture(0, m_Check);
 	}
 
 	void SandBoxLayer::OnDetach() {
@@ -89,6 +109,11 @@ namespace Vulcanite {
 		// 而不是依赖成员析构顺序。
 		m_AltPipeline = nullptr;
 		m_PosOnlyPipeline = nullptr;
+
+		m_SpriteMaterial = nullptr;
+		m_TexturePipeline = nullptr;
+		m_Check = nullptr;
+
 		VULCANITE_CLIENT_INFO("SandBoxLayer detached");
 	}
 
@@ -104,12 +129,12 @@ namespace Vulcanite {
 		Renderer2D::BeginSence(viewProject);
 
 		DrawDemoPolylines();
-		// quad 默认是 1×1 世界单位,而网格间距只有 0.09:
-		// 缩小到 0.08×0.08,让 400 个矩形彼此分开(否则会糊成一片)
+		//quad 默认是 1×1 世界单位,而网格间距只有 0.09:
+		//缩小到 0.08×0.08,让 400 个矩形彼此分开(否则会糊成一片)
 		glm::mat4 transform = glm::scale(glm::mat4(1.0f), glm::vec3(0.08f));
 
-		// 20×20 网格,色相沿对角线递进 → 彩虹斜条纹
-		// 正交可见范围:x ∈ [-1.78, 1.78], y ∈ [-1, 1]
+		//20×20 网格,色相沿对角线递进 → 彩虹斜条纹
+		//正交可见范围:x ∈ [-1.78, 1.78], y ∈ [-1, 1]
 		for (int x = 0; x < 20; x++) {
 			for (int y = 0; y < 20; y++) {
 				// 第 10 列起换用第二条管线:Renderer2D 只结算"四边形批",
@@ -127,10 +152,10 @@ namespace Vulcanite {
 				Renderer2D::DrawQuad({ fx, fy, 0.0f }, { rgb.r, rgb.g, rgb.b, 1.0f }, transform);
 			}
 		}
-
-		// 先画折线/曲线:它们和下面的 quad 落在同一个批里(同管线、同布局、同一次绘制)
 		
-		
+		Renderer2D::SetQuadPipeline(m_TexturePipeline);
+		Renderer2D::SetQuadMaterial(m_SpriteMaterial);
+		Renderer2D::DrawQuadTexture({ 0.0f,0.0f,0.0f }, glm::scale(glm::mat4(1.0f), glm::vec3(0.8f)), { 0.0f,0.0f }, { 1.0f,1.0f });
 		Renderer2D::EndSence();
 
 		// ===== 演示二:用"不同顶点布局"的管线画一个三角形 =====

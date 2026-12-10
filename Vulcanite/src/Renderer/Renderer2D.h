@@ -6,6 +6,7 @@
 
 namespace Vulcanite {
 	class Pipeline;
+	class Material;
 
 	class Renderer2D {
 	public:
@@ -21,11 +22,17 @@ namespace Vulcanite {
 		//  - 同一帧里两条批各产生一条 DrawCommand,可以各用各的着色器
 		static void SetQuadPipeline(const Ref<Pipeline>& pipeline);
 		static void SetLinePipeline(const Ref<Pipeline>& pipeline);
+		static void SetQuadMaterial(const Ref<Material>& material);
 		static Ref<Pipeline> GetQuadPipeline();
 		static Ref<Pipeline> GetLinePipeline();
+		static Ref<Material> GetQuadMaterial();
 
-		// 四边形:世界坐标 = transform * 单位四边形 + position
+ 		// 四边形:世界坐标 = transform * 单位四边形 + position
 		static void DrawQuad(const glm::vec3& position, const glm::vec4& color, const glm::mat4& transform);
+
+		static void DrawQuadTexture(const glm::vec3& position, const glm::mat4& transform,
+			const glm::vec2& uv0 = { 0.0f,0.0f }, const glm::vec2& uv1 = { 1.0f,1.0f },
+			const glm::vec4& color = { 1.0f,1.0f,1.0f,1.0f });
 
 		// ===== 线段 / 折线(进入折线批)=====
 		// 在 CPU 端展开成"有宽度的三角形条带",因此同一条批内的折线共享一次绘制。

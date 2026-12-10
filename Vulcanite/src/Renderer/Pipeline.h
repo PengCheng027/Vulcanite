@@ -64,10 +64,13 @@ namespace Vulcanite {
 
 	struct DescriptorBinding {
 		uint32_t Binding = 0;
+		uint32_t Set = 0;
 		DescriptorType Type = DescriptorType::UniformBuffer;
 		ShaderStage Stages = ShaderStage::Vertex | ShaderStage::Fragment;
 		uint32_t Count = 1;
 	};
+
+	static constexpr uint32_t MaxMaterialTextures = 8;
 
 	struct PipelineSpe {
 		std::string VertexShaderPath;
@@ -95,9 +98,21 @@ namespace Vulcanite {
 		//      两边保持一致才能共用同一份描述符集。
 		static std::vector<DescriptorBinding> DefaultFrameBindings() {
 			return {
-				DescriptorBinding{ 0, DescriptorType::UniformBuffer,
+				DescriptorBinding{ 0, 0, DescriptorType::UniformBuffer,
 					ShaderStage::Vertex | ShaderStage::Fragment, 1 },
 			};
+		}
+
+		// set 1: 材质(管线只声明"我用 set 1"，具体 layout 由 Context 拥有)
+		static std::vector<DescriptorBinding> MaterialBindings() {
+			return { DescriptorBinding{0,1,DescriptorType::Texture2D,ShaderStage::Fragment,1} };
+		}
+
+		// 纹理管线 = 帧级 + 材质
+		static std::vector<DescriptorBinding> TexturedBindings() {
+			auto bingdings = DefaultFrameBindings();
+			bingdings.push_back(DescriptorBinding{ 0,1,DescriptorType::Texture2D,ShaderStage::Fragment,1 });
+			return bingdings;
 		}
 
 		// 实际生效的绑定列表(空 → 默认)

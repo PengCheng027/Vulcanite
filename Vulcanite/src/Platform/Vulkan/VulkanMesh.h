@@ -1,10 +1,12 @@
 #pragma once
 #include <vector>
-#include <vulkan/vulkan.h>
 
 #include "Renderer/Mesh.h"
 
 namespace Vulcanite {
+	// Vulkan 后端的具体网格。
+	// 说明:网格只保存 CPU 侧的顶点/索引数据(批处理的"存储"),本身不持有任何
+	// Vulkan 对象 —— 数据每帧由 VulkanContext 追加进动态缓冲,所以这里无需 RAII 化。
 	class VulkanMesh :public Mesh {
 	public:
 		VulkanMesh(const std::vector<Vertex>& vertices, const std::vector<uint32_t>& indices);
@@ -28,8 +30,6 @@ namespace Vulcanite {
 		bool AppendIndices(const uint32_t* indices, uint32_t indexCount) override;
 		void ResetGeometry() override;
 
-		static VkVertexInputBindingDescription GetBindingDescription();
-		static std::vector<VkVertexInputAttributeDescription> GetAttributeDescriptions();
 	private:
 
 		std::vector<Vertex> m_Vertices;

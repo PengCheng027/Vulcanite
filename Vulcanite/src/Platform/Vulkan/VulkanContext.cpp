@@ -1,15 +1,19 @@
 #include <algorithm>
+#include <limits>
 #include <string>
 #include <set>
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <utility>
+#include <ranges>
 
 #include "Core/Assert.h"
 #include "Core/VulLog.h"
 
 #include "Platform/Vulkan/VulkanContext.h"
 #include "Platform/Vulkan/VulkanPipeline.h"
+#include "Platform/Vulkan/VulkanMaterial.h"
 
 namespace Vulcanite {
 	// 注:静态四边形数据已移除。几何数据由应用层(Renderer2D)每帧通过
@@ -24,44 +28,12 @@ namespace Vulcanite {
 
 	VulkanContext::~VulkanContext() {
 		s_Instance = nullptr;
-		// 等待 GPU 完成所有已提交的命令,再销毁资源
+		// 先等 GPU 完成所有已提交的命令,再让 RAII 成员按"声明逆序"自动销毁。
 		// (否则可能销毁仍在被命令缓冲使用的 framebuffer 等,触发 VUID-vkDestroyFramebuffer-framebuffer-00892)
-		vkDeviceWaitIdle(m_Device);
-
-	#ifdef VULCANITE_DEBUG
-		DestroyDebugUtilsMessengerEXT(m_Instance, m_DebugMessenger, nullptr);
-	#endif
-		CleanupSwapChain();
-
-		for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
-			vkDestroyBuffer(m_Device, m_UniformBuffers[i], nullptr);
-			vkFreeMemory(m_Device, m_UniformBuffersMemory[i], nullptr);
+		// 注意:这里不再有任何 vkDestroy* / vkFree* —— 全部交给 vk::raii::* 的析构函数。
+		if (*m_Device) {
+			m_Device.waitIdle();
 		}
-
-		vkDestroyDescriptorPool(m_Device, m_DescriptorPool, nullptr);
-		// 描述符池先释放,再销毁它依赖的帧级布局
-		// (管线归 Renderer2D 所有,已在 Renderer::ShutDown 阶段释放)
-		vkDestroyDescriptorSetLayout(m_Device, m_FrameDescriptorSetLayout, nullptr);
-		m_FrameDescriptorSetLayout = VK_NULL_HANDLE;
-
-		for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
-			vkDestroySemaphore(m_Device, m_ImageAvailableSemaphores[i], nullptr);
-			vkDestroyFence(m_Device, m_InFlightFences[i], nullptr);
-		}
-
-		for (size_t i = 0; i < m_RenderFinishedSemaphores.size(); i++) {
-			vkDestroySemaphore(m_Device, m_RenderFinishedSemaphores[i], nullptr);
-		}
-
-		DestroyDynamicBuffers();
-
-		vkDestroyCommandPool(m_Device, m_CommandPool, nullptr);
-
-		vkDestroyRenderPass(m_Device, m_RenderPass, nullptr);
-
-		vkDestroyDevice(m_Device, nullptr);
-		vkDestroySurfaceKHR(m_Instance, m_Surface, nullptr);
-		vkDestroyInstance(m_Instance, nullptr);
 	}
 
 	void VulkanContext::Init(int width, int height) {
@@ -72,26 +44,37 @@ namespace Vulcanite {
 			m_WindowHandle = glfwCreateWindow(width, height, "Vulkan", nullptr, nullptr);
 		}
 
-		CreateInstance();
+		// RAII 的创建构造失败会抛 vk::SystemError。这里统一兜住:
+		// 记录完整错误(含 VkResult 与是哪一步),然后断言 —— 与原来"校验返回值 + 断言"等价,
+		// 但不会让异常一路冒到 main 之外导致 terminate。
+		try {
+			CreateInstance();
 
-	#ifdef VULCANITE_DEBUG
-		SetupDebugMessenger();
-	#endif
-		CreateSurface();
-		PickPhysicalDevice();
-		CreateLogicalDevice();
-		CreateSwapChain();
-		CreateImageViews();
-		CreateRenderPass();
-		CreateFrameDescriptorSetLayout();   // 帧级布局必须在描述符池/集之前
-		CreateFramebuffers();
-		CreateCommandPool();
-		CreateUniformBuffers();
-		CreateDescriptorPool();
-		CreateDescriptorSets();
-		CreateCommandBuffer();
-		CreateSynObjects();
-		CreateDynamicBuffers();
+		#ifdef VULCANITE_DEBUG
+			SetupDebugMessenger();
+		#endif
+			CreateSurface();
+			PickPhysicalDevice();
+			CreateLogicalDevice();
+			CreateSwapChain();
+			CreateImageViews();
+			CreateRenderPass();
+			CreateFrameDescriptorSetLayout();   // 帧级布局必须在描述符池/集之前
+			CreateMaterialDescriptorSetLayout();
+			CreateFramebuffers();
+			CreateCommandPool();
+			CreateUniformBuffers();
+			CreateDescriptorPool();
+			CreateDescriptorSets();
+			CreateCommandBuffer();
+			CreateSynObjects();
+			CreateDynamicBuffers();
+		}
+		catch (const vk::SystemError& error) {
+			VULCANITE_CORE_ERROR("Vulkan 初始化失败:{0}", error.what());
+			VULCANITE_CORE_ASSERT(false, "Vulkan 初始化失败(见上一条日志)!");
+			return;
+		}
 
 		VULCANITE_CORE_INFO("Vulkan context initialized successfully (swapchain {0}x{1})",
 			m_SwapChainExtent.width, m_SwapChainExtent.height);
@@ -103,49 +86,56 @@ namespace Vulcanite {
 		VULCANITE_CORE_ASSERT(suppValidatLayer, "Vulkan validation layer non't support");
 	#endif
 
-		VkApplicationInfo appInfo{};
-		appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+		vk::ApplicationInfo appInfo{};
 		appInfo.pApplicationName = "Vulcanite";
 		appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
 		appInfo.pEngineName = "No Engine";
 		appInfo.engineVersion = VK_MAKE_VERSION(1, 0, 0);
-		appInfo.apiVersion = VK_API_VERSION_1_0;
 
-		VkInstanceCreateInfo createInfo{};
-		createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+		// 请求的 Vulkan 版本:优先 1.4,退化到 1.3(引擎用到的 dynamicRendering /
+		// synchronization2 都是 1.3 特性,再低就没有意义了)。
+		// 注意:之前这里写死 1.0,却在 IsDeviceSuitable() 里查询
+		// vk::PhysicalDeviceVulkan13Features —— 1.0 实例下这些结构体不会被填充,
+		// 导致 dynamicRendering / synchronization2 恒为 false,最终把所有 GPU 判成"不合适"。
+		const uint32_t loaderApiVersion = vk::enumerateInstanceVersion();
+		VULCANITE_CORE_ASSERT(loaderApiVersion >= VK_API_VERSION_1_3,
+			"Vulkan loader 版本过低:需要 >= 1.3(请更新显卡驱动 / Vulkan Runtime)");
+
+		appInfo.apiVersion = (loaderApiVersion >= VK_API_VERSION_1_4) ? VK_API_VERSION_1_4 : VK_API_VERSION_1_3;
+
+		VULCANITE_CORE_INFO("Vulkan instance version: {0}.{1} (loader {2}.{3}.{4})",
+			VK_API_VERSION_MAJOR(appInfo.apiVersion), VK_API_VERSION_MINOR(appInfo.apiVersion),
+			VK_API_VERSION_MAJOR(loaderApiVersion), VK_API_VERSION_MINOR(loaderApiVersion),
+			VK_API_VERSION_PATCH(loaderApiVersion));
+
+		vk::InstanceCreateInfo createInfo{};
 		createInfo.pApplicationInfo = &appInfo;
 
 		std::vector<const char*> extension = GetRequiredExtensions();
-		createInfo.enabledExtensionCount = static_cast<uint32_t>(extension.size());
-		createInfo.ppEnabledExtensionNames = extension.data();
+		createInfo.setPEnabledExtensionNames(extension);
 
 	#ifdef VULCANITE_DEBUG
-		VkDebugUtilsMessengerCreateInfoEXT debugCreateInfo{};
-		createInfo.enabledLayerCount = static_cast<uint32_t>(m_ValidationLayers.size());
-		createInfo.ppEnabledLayerNames = m_ValidationLayers.data();
+		vk::DebugUtilsMessengerCreateInfoEXT debugCreateInfo{};
+		createInfo.setPEnabledLayerNames(m_ValidationLayers);
 
 		PopulateDebugMessengerCreateInfo(debugCreateInfo);
 
-		createInfo.pNext = static_cast<VkDebugUtilsMessengerCreateInfoEXT*>(&debugCreateInfo);
+		createInfo.pNext = &debugCreateInfo;
 	#else
-		createInfo.enabledLayerCount = 0;
 		createInfo.pNext = nullptr;
 	#endif
 
-		VkResult createInsRes = vkCreateInstance(&createInfo, nullptr, &m_Instance);
-		VULCANITE_CORE_ASSERT(createInsRes == VK_SUCCESS, "vulkan create instance failed!");
+		// RAII 创建构造:失败抛 vk::SystemError(等价于原来 vkCreateInstance 失败后的断言)
+		m_Instance = vk::raii::Instance{ m_Context, createInfo };
+		VULCANITE_CORE_ASSERT(*m_Instance, "vulkan create instance failed!");
 	}
 
 	bool VulkanContext::CheckValidationLayerSupport() const {
-		uint32_t layerCount;
-		vkEnumerateInstanceLayerProperties(&layerCount, nullptr);
-
-		std::vector<VkLayerProperties> availableLayers(layerCount);
-		vkEnumerateInstanceLayerProperties(&layerCount, availableLayers.data());
+		const std::vector<vk::LayerProperties> availableLayers = m_Context.enumerateInstanceLayerProperties();
 
 		for (const char* layerName : m_ValidationLayers) {
-			auto itLayer = std::find_if(availableLayers.begin(), availableLayers.end(), [layerName](const VkLayerProperties& comAvaLayre) {
-				return strcmp(layerName, comAvaLayre.layerName) == 0;
+			auto itLayer = std::find_if(availableLayers.begin(), availableLayers.end(), [layerName](const vk::LayerProperties& comAvaLayre) {
+				return strcmp(layerName, comAvaLayre.layerName.data()) == 0;
 			});
 
 			if (itLayer != availableLayers.end()) {
@@ -172,113 +162,153 @@ namespace Vulcanite {
 	}
 
 	void VulkanContext::SetupDebugMessenger() {
-		VkDebugUtilsMessengerCreateInfoEXT createInfo;
+		vk::DebugUtilsMessengerCreateInfoEXT createInfo{};
 		PopulateDebugMessengerCreateInfo(createInfo);
 
-		VkResult createDebugUtiMessEXT = CreateDebugUtilsMessengerEXT(m_Instance, &createInfo, nullptr, &m_DebugMessenger);
-		VULCANITE_CORE_ASSERT(createDebugUtiMessEXT == VK_SUCCESS, "failed to set up debug messenger!");
+		// Instance 的扩展函数由 Context 里的 InstanceDispatcher 解析,
+		// 所以不再需要手写 vkGetInstanceProcAddr 包装
+		m_DebugMessenger = vk::raii::DebugUtilsMessengerEXT{ m_Instance, createInfo };
+		VULCANITE_CORE_ASSERT(*m_DebugMessenger, "failed to set up debug messenger!");
 	}
 
-	void VulkanContext::PopulateDebugMessengerCreateInfo(VkDebugUtilsMessengerCreateInfoEXT& createInfo) {
-		createInfo = {};
-		createInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
-		createInfo.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
-			VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
-		createInfo.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
-			VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
-		createInfo.pfnUserCallback = DebugCallback;
+	void VulkanContext::PopulateDebugMessengerCreateInfo(vk::DebugUtilsMessengerCreateInfoEXT& createInfo) {
+		createInfo = vk::DebugUtilsMessengerCreateInfoEXT{};
+		createInfo.setMessageSeverity(
+			vk::DebugUtilsMessageSeverityFlagBitsEXT::eVerbose |
+			vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning |
+			vk::DebugUtilsMessageSeverityFlagBitsEXT::eError);
+		createInfo.setMessageType(
+			vk::DebugUtilsMessageTypeFlagBitsEXT::eGeneral |
+			vk::DebugUtilsMessageTypeFlagBitsEXT::eValidation |
+			vk::DebugUtilsMessageTypeFlagBitsEXT::ePerformance);
+		// DebugCallback 保持 C 签名(日志文案与原来完全一致),
+		// 这里按 Vulkan-Hpp 的惯例把函数指针转成 vk 命名空间的 PFN 类型(布局/ABI 相同)
+		createInfo.pfnUserCallback = reinterpret_cast<vk::PFN_DebugUtilsMessengerCallbackEXT>(DebugCallback);
 		createInfo.pUserData = nullptr;
 	}
 
 	void VulkanContext::CreateSurface() {
-		VkResult result = glfwCreateWindowSurface(m_Instance, m_WindowHandle, nullptr, &m_Surface);
+		// GLFW 只认裸句柄,这里先拿到 VkSurfaceKHR,再立刻交给 RAII 接管(创建构造析构会 vkDestroySurfaceKHR)
+		VkSurfaceKHR surface = VK_NULL_HANDLE;
+		VkResult result = glfwCreateWindowSurface(static_cast<VkInstance>(*m_Instance), m_WindowHandle, nullptr, &surface);
 		VULCANITE_CORE_ASSERT(result == VK_SUCCESS, "failed to create window surface!");
+
+		m_Surface = vk::raii::SurfaceKHR{ m_Instance, surface };
 	}
 
 	void VulkanContext::PickPhysicalDevice() {
-		uint32_t deviceCount = 0;
-		vkEnumeratePhysicalDevices(m_Instance, &deviceCount, nullptr);
+		std::vector<vk::raii::PhysicalDevice> pyhDevices = m_Instance.enumeratePhysicalDevices();
 
-		VULCANITE_CORE_ASSERT(deviceCount != 0, "Physical devices count is 0!");
+		VULCANITE_CORE_ASSERT(!pyhDevices.empty(), "Physical devices count is 0!");
 
-		std::vector<VkPhysicalDevice> devices(deviceCount);
-		vkEnumeratePhysicalDevices(m_Instance, &deviceCount, devices.data());
+		auto const devIt = std::ranges::find_if(pyhDevices, [&](auto const& phyDevice) {
+			return IsDeviceSuitable(phyDevice);
+		});
 
-		for (const VkPhysicalDevice& device : devices) {
-			if (IsDeviceSuitable(device)) {
-				m_PhysicalDevice = device;
-				break;
-			}
+		if (devIt == pyhDevices.end()) {
+			VULCANITE_CORE_ASSERT(false, "failed to find a suitable GPU!");
 		}
 
-		VULCANITE_CORE_ASSERT(m_PhysicalDevice != VK_NULL_HANDLE, "failed to find a suitable GPU!");
-
+		m_PhysicalDevice = *devIt;
 		// 打印选中 GPU 的设备名,方便确认连接到了哪块显卡
-		VkPhysicalDeviceProperties deviceProperties;
-		vkGetPhysicalDeviceProperties(m_PhysicalDevice, &deviceProperties);
-		VULCANITE_CORE_INFO("Pick physical device: {0}", deviceProperties.deviceName);
+		vk::PhysicalDeviceProperties deviceProperties = m_PhysicalDevice.getProperties();
+		VULCANITE_CORE_INFO("Pick physical device: {0}", deviceProperties.deviceName.data());
 	}
 
 	void VulkanContext::CreateLogicalDevice() {
 		QueueFamilyIndices indices = FindQueueFamilies(m_PhysicalDevice);
 
 		float queuePriority = 1.0f;
-		std::vector<VkDeviceQueueCreateInfo> queueCreateInfos;
+		std::vector<vk::DeviceQueueCreateInfo> queueCreateInfos;
 		std::set<uint32_t> uniqueQueueFamilies = { indices.graphicsFamily.value(),indices.presentFamily.value() };
 		for (uint32_t queueFamily : uniqueQueueFamilies) {
-			VkDeviceQueueCreateInfo queueCreateInfo{};
-			queueCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+			vk::DeviceQueueCreateInfo queueCreateInfo{};
 			queueCreateInfo.queueFamilyIndex = queueFamily;
 			queueCreateInfo.queueCount = 1;
 			queueCreateInfo.pQueuePriorities = &queuePriority;
 			queueCreateInfos.push_back(queueCreateInfo);
 		}
 
-		VkPhysicalDeviceFeatures deviceFeatures{};
+		// query for Vulkan 1.3 features
+		vk::PhysicalDeviceFeatures phyDevFeatur;
+		phyDevFeatur.samplerAnisotropy = true;
+		vk::PhysicalDeviceFeatures2 phyDevFeatur2;
+		phyDevFeatur2.features = phyDevFeatur;
+		vk::PhysicalDeviceVulkan13Features phyDevVul3Feature;
+		phyDevVul3Feature.synchronization2 = true;
+		phyDevVul3Feature.dynamicRendering = true;
+		vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT phyDevExtDynFeature;
+		phyDevExtDynFeature.extendedDynamicState = true;
+		vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan13Features, vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT> featureChain = {
+			phyDevFeatur2,
+			phyDevVul3Feature,
+			phyDevExtDynFeature
+		};
 
-		VkDeviceCreateInfo createInfo{};
-		createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+		vk::DeviceCreateInfo createInfo{};
+		// 特性已经通过 pNext 里的 VkPhysicalDeviceFeatures2 链指定,
+		// 此时 pEnabledFeatures 必须为 nullptr(VUID-VkDeviceCreateInfo-pNext-00373)。
+		createInfo.pNext = &featureChain.get<vk::PhysicalDeviceFeatures2>();
+		createInfo.pEnabledFeatures = nullptr;
 
-		createInfo.queueCreateInfoCount = static_cast<uint32_t>(queueCreateInfos.size());
-		createInfo.pQueueCreateInfos = queueCreateInfos.data();
+		createInfo.queueCreateInfoCount = 1,
+		createInfo.setQueueCreateInfos(queueCreateInfos);
 
-		createInfo.pEnabledFeatures = &deviceFeatures;
+		createInfo.enabledExtensionCount = static_cast<uint32_t>(m_RequiredDeviceExtension.size());
+		createInfo.setPEnabledExtensionNames(m_DeviceExtensions);
 
-		createInfo.enabledExtensionCount = static_cast<uint32_t>(m_DeviceExtensions.size());
-		createInfo.ppEnabledExtensionNames = m_DeviceExtensions.data();
+		// vk::raii::Device 的创建构造需要 vk::raii::PhysicalDevice
+		m_Device = vk::raii::Device{ m_PhysicalDevice, createInfo };
+		VULCANITE_CORE_ASSERT(*m_Device, "failed to create logical device!");
 
-		VkResult createDeviceRes = vkCreateDevice(m_PhysicalDevice, &createInfo, nullptr, &m_Device);
-		VULCANITE_CORE_ASSERT(createDeviceRes == VK_SUCCESS, "failed to create logical device!");
-
-		vkGetDeviceQueue(m_Device, indices.graphicsFamily.value(), 0, &m_GraphicsQueue);
-		vkGetDeviceQueue(m_Device, indices.presentFamily.value(), 0, &m_PresentQueue);
+		m_GraphicsQueue = m_Device.getQueue(indices.graphicsFamily.value(), 0);
+		m_PresentQueue = m_Device.getQueue(indices.presentFamily.value(), 0);
 	}
 
-	bool VulkanContext::IsDeviceSuitable(VkPhysicalDevice device) {
-		QueueFamilyIndices indices = FindQueueFamilies(device);
+	bool VulkanContext::IsDeviceSuitable(const vk::raii::PhysicalDevice& physicalDevice) {
+		// Check if the physicalDevice supports the Vulkan 1.3 API version
+		bool supportsVulkan1_3 = physicalDevice.getProperties().apiVersion >= VK_API_VERSION_1_3;
 
-		bool extensionsSupported = CheckDeviceExtensionSupport(device);
+		// Check if any of the queue families support both graphics and presentation to our surface
+		auto     queueFamilies = physicalDevice.getQueueFamilyProperties();
+		uint32_t qfpIndex = 0;
+		bool     supportsGraphicsAndPresent =
+			std::ranges::any_of(queueFamilies,
+				[&physicalDevice, &surface = this->m_Surface, &qfpIndex](auto const& qfp) {
+					bool const suitable = (qfp.queueFlags & vk::QueueFlagBits::eGraphics) && physicalDevice.getSurfaceSupportKHR(qfpIndex, *surface);
+					qfpIndex++;
+					return suitable;
+				});
 
-		bool swapChainAdquate = false;
-		if (extensionsSupported) {
-			SwapChainSupportDetails swapChainSupport = QuerySwapChainSupport(device);
-			swapChainAdquate = !swapChainSupport.formats.empty() && !swapChainSupport.presentModes.empty();
-		}
+		// Check if all required physicalDevice extensions are available
+		auto availableDeviceExtensions = physicalDevice.enumerateDeviceExtensionProperties();
+		bool supportsAllRequiredExtensions =
+			std::ranges::all_of(m_RequiredDeviceExtension,
+				[&availableDeviceExtensions](auto const& requiredDeviceExtension) {
+					return std::ranges::any_of(availableDeviceExtensions,
+						[requiredDeviceExtension](auto const& availableDeviceExtension) { return strcmp(availableDeviceExtension.extensionName, requiredDeviceExtension) == 0; });
+				});
 
-		return indices.IsComplete() && extensionsSupported && swapChainAdquate;
+		// Check if the physicalDevice supports the required features
+		auto features = physicalDevice.template getFeatures2<vk::PhysicalDeviceFeatures2,
+			vk::PhysicalDeviceVulkan13Features,
+			vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>();
+		bool supportsRequiredFeatures = features.template get<vk::PhysicalDeviceFeatures2>().features.samplerAnisotropy &&
+			features.template get<vk::PhysicalDeviceVulkan13Features>().dynamicRendering &&
+			features.template get<vk::PhysicalDeviceVulkan13Features>().synchronization2 &&
+			features.template get<vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>().extendedDynamicState;
+
+		// Return true if the physicalDevice meets all the criteria
+		return supportsVulkan1_3 && supportsGraphicsAndPresent && supportsAllRequiredExtensions && supportsRequiredFeatures;
 	}
 
-	bool VulkanContext::CheckDeviceExtensionSupport(VkPhysicalDevice device) {
-		uint32_t extensionCount;
-		vkEnumerateDeviceExtensionProperties(device, nullptr, &extensionCount, nullptr);
-
-		std::vector<VkExtensionProperties> availableExtensions(extensionCount);
-		vkEnumerateDeviceExtensionProperties(device, nullptr, &extensionCount, availableExtensions.data());
+	bool VulkanContext::CheckDeviceExtensionSupport(const vk::raii::PhysicalDevice& device) {
+		const std::vector<vk::ExtensionProperties> availableExtensions = device.enumerateDeviceExtensionProperties();
 
 		std::set<std::string> requireExtensions(m_DeviceExtensions.begin(), m_DeviceExtensions.end());
 
-		for (const VkExtensionProperties& extension : availableExtensions) {
-			requireExtensions.erase(extension.extensionName);
+		for (const vk::ExtensionProperties& extension : availableExtensions) {
+			requireExtensions.erase(extension.extensionName.data());
 		}
 
 		//如果m_DeviceExtensions当中的扩展都被支持的话，那么
@@ -286,23 +316,19 @@ namespace Vulcanite {
 		return requireExtensions.empty();
 	}
 
-	VulkanContext::QueueFamilyIndices VulkanContext::FindQueueFamilies(VkPhysicalDevice device) {
+	VulkanContext::QueueFamilyIndices VulkanContext::FindQueueFamilies(const vk::raii::PhysicalDevice& device) {
 		QueueFamilyIndices indices;
 
-		uint32_t queueFamilyCount = 0;
-		vkGetPhysicalDeviceQueueFamilyProperties(device, &queueFamilyCount, nullptr);
-
-		std::vector<VkQueueFamilyProperties> queueFamilies(queueFamilyCount);
-		vkGetPhysicalDeviceQueueFamilyProperties(device, &queueFamilyCount, queueFamilies.data());
+		const std::vector<vk::QueueFamilyProperties> queueFamilies = device.getQueueFamilyProperties();
 
 		int i = 0;
-		for (const VkQueueFamilyProperties& queueFamily : queueFamilies) {
-			if (queueFamily.queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+		for (const vk::QueueFamilyProperties& queueFamily : queueFamilies) {
+			if (queueFamily.queueFlags & vk::QueueFlagBits::eGraphics) {
 				indices.graphicsFamily = i;
 			}
 
-			VkBool32 presentSupport = false;
-			vkGetPhysicalDeviceSurfaceSupportKHR(device, i, m_Surface, &presentSupport);
+			// 只需要"存在某个支持呈现的队列族"这个布尔结果,异常即失败
+			vk::Bool32 presentSupport = device.getSurfaceSupportKHR(static_cast<uint32_t>(i), *m_Surface);
 
 			if (presentSupport) {
 				indices.presentFamily = i;
@@ -321,59 +347,55 @@ namespace Vulcanite {
 	void VulkanContext::CreateSwapChain() {
 		SwapChainSupportDetails swapChainSupport = QuerySwapChainSupport(m_PhysicalDevice);
 
-		VkSurfaceFormatKHR surfaceFormat = ChooseSwapSurfaceFormat(swapChainSupport.formats);
-		VkPresentModeKHR presentMode = ChooseSwapPresentMode(swapChainSupport.presentModes);
-		VkExtent2D extent = ChooseSwapExtent(swapChainSupport.capabilities);
+		vk::SurfaceFormatKHR surfaceFormat = ChooseSwapSurfaceFormat(swapChainSupport.formats);
+		vk::PresentModeKHR presentMode = ChooseSwapPresentMode(swapChainSupport.presentModes);
+		vk::Extent2D extent = ChooseSwapExtent(swapChainSupport.capabilities);
 
 		uint32_t imageCount = swapChainSupport.capabilities.minImageCount + 1;
 		if (swapChainSupport.capabilities.maxImageCount > 0 && imageCount > swapChainSupport.capabilities.maxImageCount) {
 			imageCount = swapChainSupport.capabilities.maxImageCount;
 		}
 
-		VkSwapchainCreateInfoKHR createInfo{};
-		createInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
-		createInfo.surface = m_Surface;
+		vk::SwapchainCreateInfoKHR createInfo{};
+		createInfo.surface = *m_Surface;
 
 		createInfo.minImageCount = imageCount;
 		createInfo.imageFormat = surfaceFormat.format;
 		createInfo.imageColorSpace = surfaceFormat.colorSpace;
 		createInfo.imageExtent = extent;
 		createInfo.imageArrayLayers = 1;
-		createInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+		createInfo.imageUsage = vk::ImageUsageFlagBits::eColorAttachment;
 
 		QueueFamilyIndices indices = FindQueueFamilies(m_PhysicalDevice);
 		uint32_t queueFamilyIndices[] = { indices.graphicsFamily.value(),indices.presentFamily.value() };
 
 		if (indices.graphicsFamily != indices.presentFamily) {
-			createInfo.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
-			createInfo.queueFamilyIndexCount = 2;
-			createInfo.pQueueFamilyIndices = queueFamilyIndices;
+			createInfo.imageSharingMode = vk::SharingMode::eConcurrent;
+			createInfo.setQueueFamilyIndices(queueFamilyIndices);
 		}
 		else {
-			createInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+			createInfo.imageSharingMode = vk::SharingMode::eExclusive;
 		}
 
 		createInfo.preTransform = swapChainSupport.capabilities.currentTransform;
-		createInfo.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+		createInfo.compositeAlpha = vk::CompositeAlphaFlagBitsKHR::eOpaque;
 		createInfo.presentMode = presentMode;
 		createInfo.clipped = VK_TRUE;
 
-		createInfo.oldSwapchain = VK_NULL_HANDLE;
+		createInfo.oldSwapchain = nullptr;
 
-		VkResult createSwapKHR = vkCreateSwapchainKHR(m_Device, &createInfo, nullptr, &m_SwapChain);
-		VULCANITE_CORE_ASSERT(createSwapKHR == VK_SUCCESS, "failed to create swap chain!");
+		m_SwapChain = vk::raii::SwapchainKHR{ m_Device, createInfo };
+		VULCANITE_CORE_ASSERT(*m_SwapChain, "failed to create swap chain!");
 
-		vkGetSwapchainImagesKHR(m_Device, m_SwapChain, &imageCount, nullptr);
-		m_SwapChainImage.resize(imageCount);
-		vkGetSwapchainImagesKHR(m_Device, m_SwapChain, &imageCount, m_SwapChainImage.data());
+		m_SwapChainImage = m_SwapChain.getImages();
 
 		m_SwapChainImageFormat = surfaceFormat.format;
 		m_SwapChainExtent = extent;
 	}
 
-	VkSurfaceFormatKHR VulkanContext::ChooseSwapSurfaceFormat(const std::vector<VkSurfaceFormatKHR>& availableFormats) {
-		for (const VkSurfaceFormatKHR& availableFormat : availableFormats) {
-			if (availableFormat.format == VK_FORMAT_B8G8R8A8_SRGB && availableFormat.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+	vk::SurfaceFormatKHR VulkanContext::ChooseSwapSurfaceFormat(const std::vector<vk::SurfaceFormatKHR>& availableFormats) {
+		for (const vk::SurfaceFormatKHR& availableFormat : availableFormats) {
+			if (availableFormat.format == vk::Format::eB8G8R8A8Srgb && availableFormat.colorSpace == vk::ColorSpaceKHR::eSrgbNonlinear) {
 				return availableFormat;
 			}
 		}
@@ -381,40 +403,28 @@ namespace Vulcanite {
 		return availableFormats[0];
 	}
 
-	VulkanContext::SwapChainSupportDetails  VulkanContext::QuerySwapChainSupport(VkPhysicalDevice physicalDevice) {
+	VulkanContext::SwapChainSupportDetails  VulkanContext::QuerySwapChainSupport(const vk::raii::PhysicalDevice& physicalDevice) {
 		SwapChainSupportDetails details;
 
-		vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, m_Surface, &details.capabilities);
+		details.capabilities = physicalDevice.getSurfaceCapabilitiesKHR(*m_Surface);
 
-		uint32_t formatModeCount = 0;
-		vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, m_Surface, &formatModeCount, nullptr);
+		details.formats = physicalDevice.getSurfaceFormatsKHR(*m_Surface);
 
-		if (formatModeCount != 0) {
-			details.formats.resize(formatModeCount);
-			vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, m_Surface, &formatModeCount, details.formats.data());
-		}
-
-		uint32_t presentModeCount = 0;
-		vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, m_Surface, &presentModeCount, nullptr);
-
-		if (presentModeCount != 0) {
-			details.presentModes.resize(presentModeCount);
-			vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, m_Surface, &presentModeCount, details.presentModes.data());
-		}
+		details.presentModes = physicalDevice.getSurfacePresentModesKHR(*m_Surface);
 
 		return details;
 	}
 
-	VkPresentModeKHR VulkanContext::ChooseSwapPresentMode(const std::vector<VkPresentModeKHR>& availablePresentModes) {
-		for (const VkPresentModeKHR& availablePresentMode : availablePresentModes) {
-			if (availablePresentMode == VK_PRESENT_MODE_MAILBOX_KHR) {
+	vk::PresentModeKHR VulkanContext::ChooseSwapPresentMode(const std::vector<vk::PresentModeKHR>& availablePresentModes) {
+		for (const vk::PresentModeKHR& availablePresentMode : availablePresentModes) {
+			if (availablePresentMode == vk::PresentModeKHR::eMailbox) {
 				return availablePresentMode;
 			}
 		}
-		return VK_PRESENT_MODE_FIFO_KHR;
+		return vk::PresentModeKHR::eFifo;
 	}
 
-	VkExtent2D VulkanContext::ChooseSwapExtent(const VkSurfaceCapabilitiesKHR& capabilities) {
+	vk::Extent2D VulkanContext::ChooseSwapExtent(const vk::SurfaceCapabilitiesKHR& capabilities) {
 		if (capabilities.currentExtent.width != std::numeric_limits<uint32_t>::max()) {
 			return capabilities.currentExtent;
 		}
@@ -422,7 +432,7 @@ namespace Vulcanite {
 			int width, height;
 			glfwGetFramebufferSize(m_WindowHandle, &width, &height);
 
-			VkExtent2D actualExtent = {
+			vk::Extent2D actualExtent = {
 				static_cast<uint32_t>(width),
 				static_cast<uint32_t>(height)
 			};
@@ -435,137 +445,131 @@ namespace Vulcanite {
 	}
 
 	void VulkanContext::CleanupSwapChain() {
-		for (VkFramebuffer framebuffer : m_SwapChainFramebuffers) {
-			vkDestroyFramebuffer(m_Device, framebuffer, nullptr);
-		}
-
-		for (VkImageView imageView : m_SwapChainImageViews) {
-			vkDestroyImageView(m_Device, imageView, nullptr);
-		}
-
-		vkDestroySwapchainKHR(m_Device, m_SwapChain, nullptr);
+		// 交换链相关资源全部是 RAII 成员/容器:清空即销毁,顺序为
+		// framebuffer → image view → swapchain(与声明顺序相反)
+		m_SwapChainFramebuffers.clear();
+		m_SwapChainImageViews.clear();
+		m_SwapChain.clear();
+		m_SwapChainImage.clear();
 	}
 
 	void VulkanContext::CreateImageViews() {
-		m_SwapChainImageViews.resize(m_SwapChainImage.size());
+		// RAII 元素不可拷贝/无默认构造,按 reserve + emplace_back 填充
+		m_SwapChainImageViews.reserve(m_SwapChainImage.size());
 
-		for (size_t i = 0; i < m_SwapChainImageViews.size(); i++) {
-			VkImageViewCreateInfo createInfo{};
-			createInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+		for (size_t i = 0; i < m_SwapChainImage.size(); i++) {
+			vk::ImageViewCreateInfo createInfo{};
 			createInfo.image = m_SwapChainImage[i];
-			createInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+			createInfo.viewType = vk::ImageViewType::e2D;
 			createInfo.format = m_SwapChainImageFormat;
-			createInfo.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
-			createInfo.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
-			createInfo.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
-			createInfo.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
-			createInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			createInfo.components.r = vk::ComponentSwizzle::eIdentity;
+			createInfo.components.g = vk::ComponentSwizzle::eIdentity;
+			createInfo.components.b = vk::ComponentSwizzle::eIdentity;
+			createInfo.components.a = vk::ComponentSwizzle::eIdentity;
+			createInfo.subresourceRange.aspectMask = vk::ImageAspectFlagBits::eColor;
 			createInfo.subresourceRange.baseMipLevel = 0;
 			createInfo.subresourceRange.levelCount = 1;
 			createInfo.subresourceRange.baseArrayLayer = 0;
 			createInfo.subresourceRange.layerCount = 1;
 
-			VkResult createImageViewRes = vkCreateImageView(m_Device, &createInfo, nullptr, &m_SwapChainImageViews[i]);
-			VULCANITE_CORE_ASSERT(createImageViewRes == VK_SUCCESS, "failed to create image views!");
+			m_SwapChainImageViews.emplace_back(m_Device, createInfo);
+			VULCANITE_CORE_ASSERT(*m_SwapChainImageViews.back(), "failed to create image views!");
 		}
 	}
 
 	void VulkanContext::CreateRenderPass() {
-		VkAttachmentDescription colorAttachment{};
+		vk::AttachmentDescription colorAttachment{};
 		colorAttachment.format = m_SwapChainImageFormat;
-		colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-		colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-		colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-		colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-		colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-		colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-		colorAttachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+		colorAttachment.samples = vk::SampleCountFlagBits::e1;
+		colorAttachment.loadOp = vk::AttachmentLoadOp::eClear;
+		colorAttachment.storeOp = vk::AttachmentStoreOp::eStore;
+		colorAttachment.stencilLoadOp = vk::AttachmentLoadOp::eDontCare;
+		colorAttachment.stencilStoreOp = vk::AttachmentStoreOp::eDontCare;
+		colorAttachment.initialLayout = vk::ImageLayout::eUndefined;
+		colorAttachment.finalLayout = vk::ImageLayout::ePresentSrcKHR;
 
-		VkAttachmentReference colorAttachmentRef{};
+		vk::AttachmentReference colorAttachmentRef{};
 		colorAttachmentRef.attachment = 0;
-		colorAttachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		colorAttachmentRef.layout = vk::ImageLayout::eColorAttachmentOptimal;
 
-		VkSubpassDescription subpass{};
-		subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-		subpass.colorAttachmentCount = 1;
-		subpass.pColorAttachments = &colorAttachmentRef;
+		vk::SubpassDescription subpass{};
+		subpass.pipelineBindPoint = vk::PipelineBindPoint::eGraphics;
+		subpass.setColorAttachments(colorAttachmentRef);
 
-		VkSubpassDependency dependency{};
+		vk::SubpassDependency dependency{};
 		dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
 		dependency.dstSubpass = 0;
-		dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-		dependency.srcAccessMask = 0;
-		dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-		dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		dependency.srcStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput;
+		dependency.srcAccessMask = {};
+		dependency.dstStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput;
+		dependency.dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
 
-		VkRenderPassCreateInfo renderPassInfo{};
-		renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-		renderPassInfo.attachmentCount = 1;
-		renderPassInfo.pAttachments = &colorAttachment;
-		renderPassInfo.subpassCount = 1;
-		renderPassInfo.pSubpasses = &subpass;
-		renderPassInfo.dependencyCount = 1;
-		renderPassInfo.pDependencies = &dependency;
+		vk::RenderPassCreateInfo renderPassInfo{};
+		renderPassInfo.setAttachments(colorAttachment);
+		renderPassInfo.setSubpasses(subpass);
+		renderPassInfo.setDependencies(dependency);
 
-		VkResult createRenderPasRes = vkCreateRenderPass(m_Device, &renderPassInfo, nullptr, &m_RenderPass);
-		VULCANITE_CORE_ASSERT(createRenderPasRes == VK_SUCCESS, "failed to create render pass!");
-		
+		m_RenderPass = vk::raii::RenderPass{ m_Device, renderPassInfo };
+		VULCANITE_CORE_ASSERT(*m_RenderPass, "failed to create render pass!");
 	}
 
 	void VulkanContext::CreateFrameDescriptorSetLayout() {
-		// 帧级绑定:binding 0 = 相机 UBO(顶点 + 片元阶段都能读)。
-		// 这里的定义必须与 PipelineSpe::DefaultFrameBindings() 保持一致 —— 两边定义相同,
-		// 任何使用默认绑定的管线都能直接使用上下文分配的这份描述符集(不要求同一个 layout 对象)。
-		VkDescriptorSetLayoutBinding uboBinding{};
-		uboBinding.binding = 0;
-		uboBinding.descriptorCount = 1;
-		uboBinding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-		uboBinding.pImmutableSamplers = nullptr;
-		uboBinding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+		// 单一真相:布局内容来自 PipelineSpe::DefaultFrameBindings()
+		const auto bindings = PipelineSpe::DefaultFrameBindings();
+		const auto vkBindings = ToVkBindings(bindings);
 
-		VkDescriptorSetLayoutCreateInfo layoutInfo{};
-		layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-		layoutInfo.bindingCount = 1;
-		layoutInfo.pBindings = &uboBinding;
+		vk::DescriptorSetLayoutCreateInfo layoutInfo{};
+		layoutInfo.setBindings(vkBindings);
 
-		VkResult result = vkCreateDescriptorSetLayout(m_Device, &layoutInfo, nullptr, &m_FrameDescriptorSetLayout);
-		VULCANITE_CORE_ASSERT(result == VK_SUCCESS, "failed to create frame descriptor set layout!");
-		if (result != VK_SUCCESS) {
-			m_FrameDescriptorSetLayout = VK_NULL_HANDLE;
+		m_FrameDescriptorSetLayout = vk::raii::DescriptorSetLayout{ m_Device, layoutInfo };
+		VULCANITE_CORE_ASSERT(*m_FrameDescriptorSetLayout, "failed to create frame descriptor set layout!");
+	}
+
+	void VulkanContext::CreateMaterialDescriptorSetLayout() {
+		std::vector<vk::DescriptorSetLayoutBinding> vkBindings;
+		for (uint32_t i = 0; i < MaxMaterialTextures; i++) {
+			vk::DescriptorSetLayoutBinding bind{};
+			bind.binding = i;
+			bind.descriptorCount = 1;
+			bind.descriptorType = vk::DescriptorType::eCombinedImageSampler;
+			bind.stageFlags = vk::ShaderStageFlagBits::eFragment;
+			vkBindings.push_back(bind);
 		}
+
+		vk::DescriptorSetLayoutCreateInfo layoutInfo{};
+		layoutInfo.setBindings(vkBindings);
+		m_MaterialDescriptorSetLayout = vk::raii::DescriptorSetLayout{ m_Device,layoutInfo };
+		VULCANITE_CORE_ASSERT(*m_MaterialDescriptorSetLayout, "failed to create material descriptor set layout");
 	}
 
 	void VulkanContext::CreateCommandPool() {
 		QueueFamilyIndices queueFamilyIndices = FindQueueFamilies(m_PhysicalDevice);
 
-		VkCommandPoolCreateInfo poolInfo{};
-		poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-		poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+		vk::CommandPoolCreateInfo poolInfo{};
+		poolInfo.flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer;
 		poolInfo.queueFamilyIndex = queueFamilyIndices.graphicsFamily.value();
 
-		VkResult createComPool = vkCreateCommandPool(m_Device, &poolInfo, nullptr, &m_CommandPool);
-		VULCANITE_CORE_ASSERT(createComPool == VK_SUCCESS, "failed to create command pool!");
+		m_CommandPool = vk::raii::CommandPool{ m_Device, poolInfo };
+		VULCANITE_CORE_ASSERT(*m_CommandPool, "failed to create command pool!");
 	}
 
 	void VulkanContext::CreateFramebuffers() {
-		m_SwapChainFramebuffers.resize(m_SwapChainImageViews.size());
+		m_SwapChainFramebuffers.reserve(m_SwapChainImageViews.size());
 
 		for (size_t i = 0; i < m_SwapChainImageViews.size(); i++) {
-			VkImageView attachments[] = {
-				m_SwapChainImageViews[i]
+			std::array<vk::ImageView, 1> attachments = {
+				*m_SwapChainImageViews[i]
 			};
 
-			VkFramebufferCreateInfo framebufferInfo{};
-			framebufferInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-			framebufferInfo.renderPass = m_RenderPass;
-			framebufferInfo.attachmentCount = 1;
-			framebufferInfo.pAttachments = attachments;
+			vk::FramebufferCreateInfo framebufferInfo{};
+			framebufferInfo.renderPass = *m_RenderPass;
+			framebufferInfo.setAttachments(attachments);
 			framebufferInfo.width = m_SwapChainExtent.width;
 			framebufferInfo.height = m_SwapChainExtent.height;
 			framebufferInfo.layers = 1;
 
-			VkResult createFramBuff = vkCreateFramebuffer(m_Device, &framebufferInfo, nullptr, &m_SwapChainFramebuffers[i]);
-			VULCANITE_CORE_ASSERT(createFramBuff == VK_SUCCESS, "failed to create framebuffer");
+			m_SwapChainFramebuffers.emplace_back(m_Device, framebufferInfo);
+			VULCANITE_CORE_ASSERT(*m_SwapChainFramebuffers.back(), "failed to create framebuffer");
 		}
 	}
 
@@ -574,220 +578,171 @@ namespace Vulcanite {
 	// 由 RecordCommandBuffer 绑定动态缓冲完成绘制。CopyBuffer 保留,供后续加载模型/纹理使用。
 
 	void VulkanContext::CreateUniformBuffers() {
-		VkDeviceSize bufferSize = sizeof(UniformBufferObject);
+		const vk::DeviceSize bufferSize = sizeof(UniformBufferObject);
 
-		m_UniformBuffers.resize(MAX_FRAMES_IN_FLIGHT);
-		m_UniformBuffersMemory.resize(MAX_FRAMES_IN_FLIGHT);
-		m_UniformBuffersMapped.resize(MAX_FRAMES_IN_FLIGHT);
+		m_UniformBuffersMemory.reserve(MAX_FRAMES_IN_FLIGHT);
+		m_UniformBuffers.reserve(MAX_FRAMES_IN_FLIGHT);
+		m_UniformBuffersMapped.reserve(MAX_FRAMES_IN_FLIGHT);
 
 		for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
-			CreateBuffer(bufferSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-				m_UniformBuffers[i], m_UniformBuffersMemory[i]);
-			vkMapMemory(m_Device, m_UniformBuffersMemory[i], 0, bufferSize, 0, &m_UniformBuffersMapped[i]);
+			vk::raii::Buffer buffer{ nullptr };
+			vk::raii::DeviceMemory memory{ nullptr };
+			CreateBuffer(m_Device, m_PhysicalDevice, bufferSize, vk::BufferUsageFlagBits::eUniformBuffer, 
+				vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+				buffer, memory);
+
+			// 常驻映射:RAII DeviceMemory 析构时自动 unmap,这里只保存裸指针
+			m_UniformBuffersMapped.push_back(memory.mapMemory(0, bufferSize));
+			m_UniformBuffersMemory.push_back(std::move(memory));
+			m_UniformBuffers.push_back(std::move(buffer));
 		}
 	}
 
-	void VulkanContext::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
-		VkMemoryPropertyFlags properties, VkBuffer& buffer, VkDeviceMemory& bufferMemory) {
-		VkBufferCreateInfo bufferInfo{};
-		bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-		bufferInfo.size = size;
-		bufferInfo.usage = usage;
-		bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	void VulkanContext::CopyBuffer(vk::Buffer srcBuffer, vk::Buffer dstBuffer, vk::DeviceSize size) {
+		// 临时命令缓冲:离开作用域由 RAII 自动 vkFreeCommandBuffers
+		vk::raii::CommandBuffer commandBuffer = BeginSingleTimeCommands(m_Device, m_CommandPool);
 
-		VkResult createBufferRes = vkCreateBuffer(m_Device, &bufferInfo, nullptr, &buffer);
-		VULCANITE_CORE_ASSERT(createBufferRes == VK_SUCCESS, "failed to create buffer!");
+		vk::CommandBufferBeginInfo beginInfo{};
+		beginInfo.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
 
-		VkMemoryRequirements memRequirements;
-		vkGetBufferMemoryRequirements(m_Device, buffer, &memRequirements);
+		commandBuffer.begin(beginInfo);
 
-		VkMemoryAllocateInfo allocInfo{};
-		allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-		allocInfo.allocationSize = memRequirements.size;
-		allocInfo.memoryTypeIndex = FindMemoryType(memRequirements.memoryTypeBits, properties);
-
-		VkResult allMemorRes = vkAllocateMemory(m_Device, &allocInfo, nullptr, &bufferMemory);
-		VULCANITE_CORE_ASSERT(allMemorRes == VK_SUCCESS, "failed to allocate buffer memory!");
-
-		vkBindBufferMemory(m_Device, buffer, bufferMemory, 0);
-	}
-
-	void VulkanContext::CopyBuffer(VkBuffer srcBuffer, VkBuffer dstBuffer, VkDeviceSize size) {
-		VkCommandBufferAllocateInfo allocInfo{};
-		allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-		allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-		allocInfo.commandPool = m_CommandPool;
-		allocInfo.commandBufferCount = 1;
-
-		VkCommandBuffer commandBuffer;
-		vkAllocateCommandBuffers(m_Device, &allocInfo, &commandBuffer);
-
-		VkCommandBufferBeginInfo beginInfo{};
-		beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-		beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-
-		vkBeginCommandBuffer(commandBuffer, &beginInfo);
-
-		VkBufferCopy copyRegion{};
+		vk::BufferCopy copyRegion{};
 		copyRegion.size = size;
-		vkCmdCopyBuffer(commandBuffer, srcBuffer, dstBuffer, 1, &copyRegion);
+		commandBuffer.copyBuffer(srcBuffer, dstBuffer, copyRegion);
 
-		vkEndCommandBuffer(commandBuffer);
-
-		VkSubmitInfo submitInfo{};
-		submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-		submitInfo.commandBufferCount = 1;
-		submitInfo.pCommandBuffers = &commandBuffer;
-
-		vkQueueSubmit(m_GraphicsQueue, 1, &submitInfo, VK_NULL_HANDLE);
-		vkQueueWaitIdle(m_GraphicsQueue);
-
-		vkFreeCommandBuffers(m_Device, m_CommandPool, 1, &commandBuffer);
-	}
-
-	uint32_t VulkanContext::FindMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties) {
-		VkPhysicalDeviceMemoryProperties memProperties;
-		vkGetPhysicalDeviceMemoryProperties(m_PhysicalDevice, &memProperties);
-
-		for (uint32_t i = 0; i < memProperties.memoryTypeCount; i++) {
-			if ((typeFilter & (1 << i)) && (memProperties.memoryTypes[i].propertyFlags & properties) == properties) {
-				return i;
-			}
-		}
-
-		VULCANITE_CORE_ASSERT(false, "failed to find suitable memory type!");
-		return UINT32_MAX;  // Debug 下断言已中断;Release 下返回显式失败值避免未定义行为
+		EndSingleTimeCommands(m_GraphicsQueue, std::move(commandBuffer));
 	}
 
 	void VulkanContext::CreateDescriptorPool() {
-		VkDescriptorPoolSize poolSize{};
-		poolSize.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-		poolSize.descriptorCount = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT);
+		std::array<vk::DescriptorPoolSize, 2> poolSize = {
+			vk::DescriptorPoolSize{vk::DescriptorType::eUniformBuffer,static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT)},
+			vk::DescriptorPoolSize{vk::DescriptorType::eCombinedImageSampler,MAX_MATERIALS * MaxMaterialTextures}
+		};
 
-		VkDescriptorPoolCreateInfo poolInfo{};
-		poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-		poolInfo.poolSizeCount = 1;
-		poolInfo.pPoolSizes = &poolSize;
-		poolInfo.maxSets = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT);
+		vk::DescriptorPoolCreateInfo poolInfo;
+		poolInfo.setFlags(vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet);
+		poolInfo.setPoolSizes(poolSize);
+		poolInfo.maxSets = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT) + MAX_MATERIALS;
 
-		VkResult createDesPool = vkCreateDescriptorPool(m_Device, &poolInfo, nullptr, &m_DescriptorPool);
-		VULCANITE_CORE_ASSERT(createDesPool == VK_SUCCESS, "failed to create descriptor pool!");
+		m_DescriptorPool = vk::raii::DescriptorPool{ m_Device, poolInfo };
+		VULCANITE_CORE_ASSERT(*m_DescriptorPool, "failed to create descriptor pool!");
 	}
 
 	void VulkanContext::CreateDescriptorSets() {
 		// 帧级布局由上下文自己拥有(不再向管线要):管线只是"引用"同一定义的布局。
-		VULCANITE_CORE_ASSERT(m_FrameDescriptorSetLayout != VK_NULL_HANDLE, "帧描述符布局尚未创建!");
-		if (m_FrameDescriptorSetLayout == VK_NULL_HANDLE) {
+		VULCANITE_CORE_ASSERT(*m_FrameDescriptorSetLayout, "帧描述符布局尚未创建!");
+		if (!*m_FrameDescriptorSetLayout) {
 			return;
 		}
-		std::vector<VkDescriptorSetLayout> layouts(MAX_FRAMES_IN_FLIGHT, m_FrameDescriptorSetLayout);
-		VkDescriptorSetAllocateInfo allocInfo{};
-		allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-		allocInfo.descriptorPool = m_DescriptorPool;
-		allocInfo.descriptorSetCount = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT);
-		allocInfo.pSetLayouts = layouts.data();
+		std::vector<vk::DescriptorSetLayout> layouts(MAX_FRAMES_IN_FLIGHT, *m_FrameDescriptorSetLayout);
+		vk::DescriptorSetAllocateInfo allocInfo{};
+		allocInfo.descriptorPool = *m_DescriptorPool;
+		allocInfo.setSetLayouts(layouts);
 
-		m_DescriptorSets.resize(MAX_FRAMES_IN_FLIGHT);
-		VkResult allDesSets = vkAllocateDescriptorSets(m_Device, &allocInfo, m_DescriptorSets.data());
-		VULCANITE_CORE_ASSERT(allDesSets == VK_SUCCESS, "failed to allocate descriptor sets!");
+		// 返回的是 std::vector<vk::raii::DescriptorSet>:析构时逐个 vkFreeDescriptorSets
+		m_DescriptorSets = m_Device.allocateDescriptorSets(allocInfo);
+		VULCANITE_CORE_ASSERT(m_DescriptorSets.size() == static_cast<size_t>(MAX_FRAMES_IN_FLIGHT),
+			"failed to allocate descriptor sets!");
 
 		for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
-			VkDescriptorBufferInfo bufferInfo{};
-			bufferInfo.buffer = m_UniformBuffers[i];
+			vk::DescriptorBufferInfo bufferInfo{};
+			bufferInfo.buffer = *m_UniformBuffers[i];
 			bufferInfo.offset = 0;
 			bufferInfo.range = sizeof(UniformBufferObject);
 
-			VkWriteDescriptorSet descriptorWrite{};
-			descriptorWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-			descriptorWrite.dstSet = m_DescriptorSets[i];
+			vk::WriteDescriptorSet descriptorWrite{};
+			descriptorWrite.dstSet = *m_DescriptorSets[i];
 			descriptorWrite.dstBinding = 0;
 			descriptorWrite.dstArrayElement = 0;
-			descriptorWrite.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+			descriptorWrite.descriptorType = vk::DescriptorType::eUniformBuffer;
 			descriptorWrite.descriptorCount = 1;
 			descriptorWrite.pBufferInfo = &bufferInfo;
 
-			vkUpdateDescriptorSets(m_Device, 1, &descriptorWrite, 0, nullptr);
+			m_Device.updateDescriptorSets(descriptorWrite, {});
 		}
 	}
 
 	void VulkanContext::CreateCommandBuffer() {
-		m_CommandBuffers.resize(MAX_FRAMES_IN_FLIGHT);
+		vk::CommandBufferAllocateInfo allocInfo{};
+		allocInfo.commandPool = *m_CommandPool;
+		allocInfo.level = vk::CommandBufferLevel::ePrimary;
+		allocInfo.commandBufferCount = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT);
 
-		VkCommandBufferAllocateInfo allocInfo{};
-		allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-		allocInfo.commandPool = m_CommandPool;
-		allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-		allocInfo.commandBufferCount = static_cast<uint32_t>(m_CommandBuffers.size());
-
-		VkResult allCommBuffRes = vkAllocateCommandBuffers(m_Device, &allocInfo, m_CommandBuffers.data());
-		VULCANITE_CORE_ASSERT(allCommBuffRes == VK_SUCCESS, "failed to allocate command buffers");
+		// RAII 命令缓冲析构时 vkFreeCommandBuffers(所以 m_CommandPool 必须比它更晚销毁)
+		m_CommandBuffers = m_Device.allocateCommandBuffers(allocInfo);
+		VULCANITE_CORE_ASSERT(m_CommandBuffers.size() == static_cast<size_t>(MAX_FRAMES_IN_FLIGHT),
+			"failed to allocate command buffers");
 	}
 
 	void VulkanContext::CreateSynObjects() {
-		m_ImageAvailableSemaphores.resize(MAX_FRAMES_IN_FLIGHT);
-		m_InFlightFences.resize(MAX_FRAMES_IN_FLIGHT);
+		const size_t imageCount = m_SwapChainImageViews.size();
+		m_ImagesFlight.assign(imageCount, vk::Fence{});
 
-		size_t imageCount = m_SwapChainImageViews.size();
-		m_RenderFinishedSemaphores.resize(imageCount);
-		m_ImagesFlight.resize(imageCount, VK_NULL_HANDLE);
+		m_ImageAvailableSemaphores.reserve(MAX_FRAMES_IN_FLIGHT);
+		m_InFlightFences.reserve(MAX_FRAMES_IN_FLIGHT);
+		m_RenderFinishedSemaphores.reserve(imageCount);
 
-		VkSemaphoreCreateInfo semaphoreInfo{};
-		semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+		vk::SemaphoreCreateInfo semaphoreInfo{};
 
-		VkFenceCreateInfo fenceInfo{};
-		fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-		fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+		vk::FenceCreateInfo fenceInfo{};
+		fenceInfo.flags = vk::FenceCreateFlagBits::eSignaled;
 
 		for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
-			VkResult createSemRes, createFenRes;
-			createSemRes = vkCreateSemaphore(m_Device, &semaphoreInfo, nullptr, &m_ImageAvailableSemaphores[i]);
-			createFenRes = vkCreateFence(m_Device, &fenceInfo, nullptr, &m_InFlightFences[i]);
-			VULCANITE_CORE_ASSERT(createSemRes == VK_SUCCESS, "failed to create frame sync objects!");
-			VULCANITE_CORE_ASSERT(createFenRes == VK_SUCCESS, "failed to create frame sync objects!");
+			m_ImageAvailableSemaphores.emplace_back(m_Device, semaphoreInfo);
+			m_InFlightFences.emplace_back(m_Device, fenceInfo);
+			VULCANITE_CORE_ASSERT(*m_ImageAvailableSemaphores.back(), "failed to create frame sync objects!");
+			VULCANITE_CORE_ASSERT(*m_InFlightFences.back(), "failed to create frame sync objects!");
 		}
 
 		for (size_t i = 0; i < imageCount; i++) {
-			VkResult createSemapRes = vkCreateSemaphore(m_Device, &semaphoreInfo, nullptr, &m_RenderFinishedSemaphores[i]);
-			VULCANITE_CORE_ASSERT(createSemapRes == VK_SUCCESS, "failed to create image render finished semaphore!");
+			m_RenderFinishedSemaphores.emplace_back(m_Device, semaphoreInfo);
+			VULCANITE_CORE_ASSERT(*m_RenderFinishedSemaphores.back(), "failed to create image render finished semaphore!");
 		}
 	}
 
 	void VulkanContext::CreateDynamicBuffers() {
 		// 顶点缓冲按**字节竞技场**使用:不再假设单一 stride,
 		// 因此可以同时容纳不同顶点布局(位置+颜色、只有位置、带 UV……)的几何。
-		const VkDeviceSize vertexBytes = static_cast<VkDeviceSize>(MAX_DYNAMIC_VERTEX_BYTES);
-		const VkDeviceSize indexBytes = static_cast<VkDeviceSize>(MAX_DYNAMIC_INDICES) * sizeof(uint32_t);
+		const vk::DeviceSize vertexBytes = static_cast<vk::DeviceSize>(MAX_DYNAMIC_VERTEX_BYTES);
+		const vk::DeviceSize indexBytes = static_cast<vk::DeviceSize>(MAX_DYNAMIC_INDICES) * sizeof(uint32_t);
 
 		m_DynamicVertexCapacityBytes = vertexBytes;
 		m_DynamicIndexCapacityBytes = indexBytes;
 
 		const size_t frameCount = MAX_FRAMES_IN_FLIGHT;
-		m_DynamicVertexBuffers.resize(frameCount);
-		m_DynamicVertexMemory.resize(frameCount);
-		m_DynamicVertexMapped.resize(frameCount);
-		m_DynamicIndexBuffers.resize(frameCount);
-		m_DynamicIndexMemory.resize(frameCount);
-		m_DynamicIndexMapped.resize(frameCount);
+
+		// RAII 元素无默认构造且不可拷贝:先 reserve,再逐个 push_back 移动进去
+		m_DynamicVertexMemory.reserve(frameCount);
+		m_DynamicVertexBuffers.reserve(frameCount);
+		m_DynamicVertexMapped.reserve(frameCount);
+		m_DynamicIndexMemory.reserve(frameCount);
+		m_DynamicIndexBuffers.reserve(frameCount);
+		m_DynamicIndexMapped.reserve(frameCount);
 		m_DynamicVertexBytesUsed.assign(frameCount, 0);
 		m_DynamicIndexCounts.assign(frameCount, 0);
 		m_DrawCommands.clear();
 
 		// CPU 可直接写入的内存类型;HOST_COHERENT 保证 memcpy 后 GPU 立即可见(无需手动 flush)
-		const VkMemoryPropertyFlags hostFlags =
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+		const vk::MemoryPropertyFlags hostFlags =
+			vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
 
 		for (size_t i = 0; i < frameCount; i++) {
 			// 动态顶点缓冲:创建 + 常驻映射(后面每帧直接 memcpy 写入)
-			CreateBuffer(vertexBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, hostFlags,
-				m_DynamicVertexBuffers[i], m_DynamicVertexMemory[i]);
-			VkResult mapVRes = vkMapMemory(m_Device, m_DynamicVertexMemory[i], 0, vertexBytes, 0, &m_DynamicVertexMapped[i]);
-			VULCANITE_CORE_ASSERT(mapVRes == VK_SUCCESS, "failed to map dynamic vertex buffer!");
+			vk::raii::Buffer vertexBuffer{ nullptr };
+			vk::raii::DeviceMemory vertexMemory{ nullptr };
+			CreateBuffer(m_Device, m_PhysicalDevice, vertexBytes, vk::BufferUsageFlagBits::eVertexBuffer, hostFlags, vertexBuffer, vertexMemory);
+			m_DynamicVertexMapped.push_back(vertexMemory.mapMemory(0, vertexBytes));
+			m_DynamicVertexMemory.push_back(std::move(vertexMemory));
+			m_DynamicVertexBuffers.push_back(std::move(vertexBuffer));
 
 			// 动态索引缓冲:批处理合并后顶点数可能超过 65535,故统一使用 uint32 索引
-			CreateBuffer(indexBytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, hostFlags,
-				m_DynamicIndexBuffers[i], m_DynamicIndexMemory[i]);
-			VkResult mapIRes = vkMapMemory(m_Device, m_DynamicIndexMemory[i], 0, indexBytes, 0, &m_DynamicIndexMapped[i]);
-			VULCANITE_CORE_ASSERT(mapIRes == VK_SUCCESS, "failed to map dynamic index buffer!");
+			vk::raii::Buffer indexBuffer{ nullptr };
+			vk::raii::DeviceMemory indexMemory{ nullptr };
+			CreateBuffer(m_Device, m_PhysicalDevice, indexBytes, vk::BufferUsageFlagBits::eIndexBuffer, hostFlags, indexBuffer, indexMemory);
+			m_DynamicIndexMapped.push_back(indexMemory.mapMemory(0, indexBytes));
+			m_DynamicIndexMemory.push_back(std::move(indexMemory));
+			m_DynamicIndexBuffers.push_back(std::move(indexBuffer));
 		}
 
 		VULCANITE_CORE_INFO("Dynamic batch buffers ready: {0} KiB vertex bytes / {1} indices per frame, {2} frames",
@@ -795,18 +750,7 @@ namespace Vulcanite {
 	}
 
 	void VulkanContext::DestroyDynamicBuffers() {
-		for (size_t i = 0; i < m_DynamicVertexBuffers.size(); i++) {
-			vkUnmapMemory(m_Device, m_DynamicVertexMemory[i]);
-			vkDestroyBuffer(m_Device, m_DynamicVertexBuffers[i], nullptr);
-			vkFreeMemory(m_Device, m_DynamicVertexMemory[i], nullptr);
-		}
-
-		for (size_t i = 0; i < m_DynamicIndexBuffers.size(); i++) {
-			vkUnmapMemory(m_Device, m_DynamicIndexMemory[i]);
-			vkDestroyBuffer(m_Device, m_DynamicIndexBuffers[i], nullptr);
-			vkFreeMemory(m_Device, m_DynamicIndexMemory[i], nullptr);
-		}
-
+		// 全部是 RAII 容器:清空即销毁(mapped 指针随 DeviceMemory 析构自动 unmap)
 		m_DynamicVertexBuffers.clear();
 		m_DynamicVertexMemory.clear();
 		m_DynamicVertexMapped.clear();
@@ -816,8 +760,8 @@ namespace Vulcanite {
 		m_DynamicIndexCounts.clear();
 	}
 
-	bool VulkanContext::AppendDynamicGeometry(const void* vertexData, VkDeviceSize vertexBytes,
-		const void* indexData, VkDeviceSize indexBytes,
+	bool VulkanContext::AppendDynamicGeometry(const void* vertexData, vk::DeviceSize vertexBytes,
+		const void* indexData, vk::DeviceSize indexBytes,
 		uint32_t& outVertexByteOffset, uint32_t& outFirstIndex) {
 
 		outVertexByteOffset = 0;
@@ -829,9 +773,9 @@ namespace Vulcanite {
 		}
 
 		// 追加位置 = 本帧已经写入的量(同一份缓冲被本帧所有绘制共用)
-		const VkDeviceSize usedVertexBytes = static_cast<VkDeviceSize>(m_DynamicVertexBytesUsed[frame]);
-		const VkDeviceSize usedIndexBytes =
-			static_cast<VkDeviceSize>(m_DynamicIndexCounts[frame]) * sizeof(uint32_t);
+		const vk::DeviceSize usedVertexBytes = static_cast<vk::DeviceSize>(m_DynamicVertexBytesUsed[frame]);
+		const vk::DeviceSize usedIndexBytes =
+			static_cast<vk::DeviceSize>(m_DynamicIndexCounts[frame]) * sizeof(uint32_t);
 
 		// 容量校验:超出则拒绝写入,避免越界覆写映射内存
 		if (usedVertexBytes + vertexBytes > m_DynamicVertexCapacityBytes ||
@@ -878,46 +822,36 @@ namespace Vulcanite {
 		m_UniBufferObject = uniBufferObject;
 	}
 
-	VkBuffer VulkanContext::GetDynamicVertexBuffer() const {
+	vk::Buffer VulkanContext::GetDynamicVertexBuffer() const {
 		if (m_DynamicVertexBuffers.empty())
-			return VK_NULL_HANDLE;
-		return m_DynamicVertexBuffers[static_cast<size_t>(m_CurrentFrame)];
+			return nullptr;
+		return *m_DynamicVertexBuffers[static_cast<size_t>(m_CurrentFrame)];
 	}
 
-	VkBuffer VulkanContext::GetDynamicIndexBuffer() const {
+	vk::Buffer VulkanContext::GetDynamicIndexBuffer() const {
 		if (m_DynamicIndexBuffers.empty())
-			return VK_NULL_HANDLE;
-		return m_DynamicIndexBuffers[static_cast<size_t>(m_CurrentFrame)];
+			return nullptr;
+		return *m_DynamicIndexBuffers[static_cast<size_t>(m_CurrentFrame)];
 	}
 
-	VkDevice VulkanContext::GetDevice() const {
-		return m_Device;
+	vk::Device VulkanContext::GetDevice() const {
+		return *m_Device;
 	}
 
-	VkRenderPass VulkanContext::GetRenderPass() const {
-		return m_RenderPass;
+	vk::RenderPass VulkanContext::GetRenderPass() const {
+		return *m_RenderPass;
 	}
 
-	VkCommandBuffer VulkanContext::GetCurrentCommandBuffer() const {
+	vk::CommandBuffer VulkanContext::GetCurrentCommandBuffer() const {
 		return m_CurrentCommandBuffer;
 	}
 
-	VkResult VulkanContext::CreateDebugUtilsMessengerEXT(
-		VkInstance instance,
-		const VkDebugUtilsMessengerCreateInfoEXT* pCreateInfo,
-		const VkAllocationCallbacks* pAllocator,
-		VkDebugUtilsMessengerEXT* pDebugMessenger) {
-
-		PFN_vkCreateDebugUtilsMessengerEXT func = 
-			(PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT");
-
-		if (func != nullptr) {
-			return func(instance, pCreateInfo, pAllocator, pDebugMessenger);
-		}
-		else {
-			VULCANITE_CORE_ASSERT(false, "GetInstanceProcAddr: createDebugMessenger,failed!");
-			return VK_ERROR_EXTENSION_NOT_PRESENT;
-		}
+	// 材质 set 分配(从共享池里取)
+	vk::raii::DescriptorSet VulkanContext::CreateMaterialDescriptorSet() {
+		vk::DescriptorSetAllocateInfo info{};
+		info.descriptorPool = *m_DescriptorPool;
+		info.setSetLayouts(*m_MaterialDescriptorSetLayout);
+		return std::move(m_Device.allocateDescriptorSets(info).front());
 	}
 
 	VKAPI_ATTR VkBool32 VKAPI_CALL VulkanContext::DebugCallback(
@@ -959,21 +893,6 @@ namespace Vulcanite {
 		return VK_FALSE;  // 返回 false,不终止应用(应用层自行决定是否崩溃)
 	}
 
-	void VulkanContext::DestroyDebugUtilsMessengerEXT(
-		VkInstance instance,
-		const VkDebugUtilsMessengerEXT debugMessenger,
-		const VkAllocationCallbacks* pAllocator) {
-		PFN_vkDestroyDebugUtilsMessengerEXT func = 
-			(PFN_vkDestroyDebugUtilsMessengerEXT)vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT");
-
-		if (func != nullptr) {
-			func(instance, debugMessenger, pAllocator);
-		}
-		else {
-			VULCANITE_CORE_ASSERT(false, "GetInstanceProcAddr: destroy DebugMessenger,failed!");
-		}
-	}
-
 	void* VulkanContext::GetWindowHandle() const {
 		return m_WindowHandle;
 	}
@@ -988,47 +907,44 @@ namespace Vulcanite {
 		memcpy(m_UniformBuffersMapped[currentImage], &m_UniBufferObject, sizeof(m_UniBufferObject));
 	}
 
-	void VulkanContext::RecordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t imageIndex) {
+	void VulkanContext::RecordCommandBuffer(vk::CommandBuffer commandBuffer, uint32_t imageIndex) {
 		m_CurrentCommandBuffer = commandBuffer;
 
-		VkCommandBufferBeginInfo beginInfo{};
-		beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+		vk::CommandBufferBeginInfo beginInfo{};
 
-		VkResult beginRes = vkBeginCommandBuffer(commandBuffer, &beginInfo);
-		VULCANITE_CORE_ASSERT(beginRes == VK_SUCCESS, "failed to begin recording command buffer!");
+		commandBuffer.begin(beginInfo);
 
-		VkRenderPassBeginInfo renderPassInfo{};
-		renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-		renderPassInfo.renderPass = m_RenderPass;
-		renderPassInfo.framebuffer = m_SwapChainFramebuffers[imageIndex];
-		renderPassInfo.renderArea.offset = { 0, 0 };
+		vk::RenderPassBeginInfo renderPassInfo{};
+		renderPassInfo.renderPass = *m_RenderPass;
+		renderPassInfo.framebuffer = *m_SwapChainFramebuffers[imageIndex];
+		renderPassInfo.renderArea.offset = vk::Offset2D{ 0, 0 };
 		renderPassInfo.renderArea.extent = m_SwapChainExtent;
 
-		VkClearValue clearColor = { {{0.0f, 0.0f, 0.0f, 1.0f}} };
+		vk::ClearValue clearColor = vk::ClearColorValue(0.0f, 0.0f, 0.0f, 1.0f);
 		renderPassInfo.clearValueCount = 1;
 		renderPassInfo.pClearValues = &clearColor;
 
-		vkCmdBeginRenderPass(commandBuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+		commandBuffer.beginRenderPass(renderPassInfo, vk::SubpassContents::eInline);
 
-		VkViewport viewport{};
+		vk::Viewport viewport{};
 		viewport.x = 0.0f;
 		viewport.y = 0.0f;
 		viewport.width = static_cast<float>(m_SwapChainExtent.width);
 		viewport.height = static_cast<float>(m_SwapChainExtent.height);
 		viewport.minDepth = 0.0f;
 		viewport.maxDepth = 1.0f;
-		vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
+		commandBuffer.setViewport(0, viewport);
 
-		VkRect2D scissor{};
-		scissor.offset = { 0, 0 };
+		vk::Rect2D scissor{};
+		scissor.offset = vk::Offset2D{ 0, 0 };
 		scissor.extent = m_SwapChainExtent;
-		vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+		commandBuffer.setScissor(0, scissor);
 
 		// 索引缓冲整帧共用,绑一次即可(每条命令用 FirstIndex 指向自己的区间)
-		VkBuffer ib = GetDynamicIndexBuffer();
-		vkCmdBindIndexBuffer(commandBuffer, ib, 0, VK_INDEX_TYPE_UINT32);
+		const vk::Buffer ib = GetDynamicIndexBuffer();
+		commandBuffer.bindIndexBuffer(ib, 0, vk::IndexType::eUint32);
 
-		VkBuffer vb = GetDynamicVertexBuffer();
+		const vk::Buffer vb = GetDynamicVertexBuffer();
 
 		// 逐条执行本帧的绘制命令 —— 命令自带管线,这就是"不同网格/不同布局用不同管线"的入口
 		static int s_LoggedFrames = 0;
@@ -1054,14 +970,34 @@ namespace Vulcanite {
 			if (vulkanPipeline == nullptr) {
 				continue;
 			}
-			vulkanPipeline->BindDescriptorSet(commandBuffer, m_DescriptorSets[m_CurrentFrame], 0);
+			vulkanPipeline->BindDescriptorSet(commandBuffer, *m_DescriptorSets[m_CurrentFrame], 0);
+
+			// 2.1) 材质 set(只在管线确实声明了 set 1 时才绑)
+			if (vulkanPipeline->UsesMaterialSet()) {
+				VulkanMaterial* vkMaterial = command.Material != nullptr
+					? dynamic_cast<VulkanMaterial*>(command.Material.get())
+					: nullptr;
+
+				if (vkMaterial == nullptr || !*vkMaterial->GetDescriptorSet()) {
+					VULCANITE_CORE_ERROR("绘制被跳过:管线需要材质 set 1,但命令没有有效材质(索引 {0} 个)",
+						command.IndexCount);
+					continue;
+				}
+
+				vulkanPipeline->BindDescriptorSet(commandBuffer, vkMaterial->GetDescriptorSet(), 1);
+			}
+			else if (command.Material != nullptr) {
+				// 纯色/无材质管线:材质是多余的,忽略即可(不绑 set 1,避免 firstSet 越界)
+				VULCANITE_CORE_WARN("绘制命令带了材质,但该管线没有 set 1,已忽略材质(索引 {0} 个)",
+					command.IndexCount);
+			}
 
 			// 3) 顶点缓冲按本批的**字节偏移**绑定:不同布局(stride)因此可以共存于同一份缓冲
-			VkDeviceSize vertexByteOffset = command.VertexByteOffset;
-			vkCmdBindVertexBuffers(commandBuffer, 0, 1, &vb, &vertexByteOffset);
+			vk::DeviceSize vertexByteOffset = command.VertexByteOffset;
+			commandBuffer.bindVertexBuffers(0, vb, vertexByteOffset);
 
 			// 4) 绘制:顶点偏移已经体现在缓冲绑定里,这里 vertexOffset 保持 0
-			vkCmdDrawIndexed(commandBuffer, command.IndexCount, 1, command.FirstIndex, 0, 0);
+			commandBuffer.drawIndexed(command.IndexCount, 1, command.FirstIndex, 0, 0);
 
 			drawnCommands++;
 			totalIndices += command.IndexCount;
@@ -1078,74 +1014,81 @@ namespace Vulcanite {
 				s_LoggedFrames, drawnCommands, totalIndices, perCommandIndices);
 		}
 
-		vkCmdEndRenderPass(commandBuffer);
+		commandBuffer.endRenderPass();
 
-		VkResult endRes = vkEndCommandBuffer(commandBuffer);
-		VULCANITE_CORE_ASSERT(endRes == VK_SUCCESS, "failed to record command buffer!");
+		commandBuffer.end();
 	}
 
 	void VulkanContext::DrawFrame() {
-		VkResult waitRes = vkWaitForFences(m_Device, 1, &m_InFlightFences[m_CurrentFrame], VK_TRUE, UINT64_MAX);
-		VULCANITE_CORE_ASSERT(waitRes == VK_SUCCESS, "wait for fences failed!");
+		const vk::Result waitRes = m_Device.waitForFences(*m_InFlightFences[m_CurrentFrame], VK_TRUE, UINT64_MAX);
+		VULCANITE_CORE_ASSERT(waitRes == vk::Result::eSuccess, "wait for fences failed!");
 
-		uint32_t imageIndex;
-		VkResult acquireRes = vkAcquireNextImageKHR(m_Device, m_SwapChain, UINT64_MAX,
-			m_ImageAvailableSemaphores[m_CurrentFrame], VK_NULL_HANDLE, &imageIndex);
+		uint32_t imageIndex = 0;
+		vk::Result acquireRes = vk::Result::eSuccess;
 
-		if (acquireRes == VK_ERROR_OUT_OF_DATE_KHR) {
+		try {
+			// ResultValue<uint32_t>:异常版本下 OutOfDate 会抛 vk::OutOfDateKHRError
+			const vk::ResultValue<uint32_t> acquire = m_SwapChain.acquireNextImage(UINT64_MAX,
+				*m_ImageAvailableSemaphores[m_CurrentFrame], vk::Fence{});
+			acquireRes = acquire.result;
+			imageIndex = acquire.value;
+		}
+		catch (const vk::OutOfDateKHRError&) {
 			return;  // 交换链过期,需重建(暂不处理)
 		}
-		VULCANITE_CORE_ASSERT(acquireRes == VK_SUCCESS || acquireRes == VK_SUBOPTIMAL_KHR,
+
+		VULCANITE_CORE_ASSERT(acquireRes == vk::Result::eSuccess || acquireRes == vk::Result::eSuboptimalKHR,
 			"failed to acquire swap chain image!");
 
 		UpdateUniformBuffer(m_CurrentFrame);
 
 		// 若该图像仍被之前的帧占用,等待其完成
-		if (m_ImagesFlight[imageIndex] != VK_NULL_HANDLE) {
-			vkWaitForFences(m_Device, 1, &m_ImagesFlight[imageIndex], VK_TRUE, UINT64_MAX);
+		if (m_ImagesFlight[imageIndex]) {
+			// m_ImagesFlight 存的是裸句柄,直接传,不要再解引用;
+			// 与原来一样忽略这条等待的返回值(下一行会重新记录 fence)
+			(void)m_Device.waitForFences(m_ImagesFlight[imageIndex], VK_TRUE, UINT64_MAX);
 		}
-		m_ImagesFlight[imageIndex] = m_InFlightFences[m_CurrentFrame];
+		m_ImagesFlight[imageIndex] = *m_InFlightFences[m_CurrentFrame];
 
-		vkResetFences(m_Device, 1, &m_InFlightFences[m_CurrentFrame]);
+		m_Device.resetFences(*m_InFlightFences[m_CurrentFrame]);
 
-		vkResetCommandBuffer(m_CommandBuffers[m_CurrentFrame], 0);
-		RecordCommandBuffer(m_CommandBuffers[m_CurrentFrame], imageIndex);
+		m_CommandBuffers[m_CurrentFrame].reset();
+		RecordCommandBuffer(*m_CommandBuffers[m_CurrentFrame], imageIndex);
 
-		VkSubmitInfo submitInfo{};
-		submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		vk::SubmitInfo submitInfo{};
 
-		VkSemaphore waitSemaphores[] = { m_ImageAvailableSemaphores[m_CurrentFrame] };
-		VkPipelineStageFlags waitStages[] = { VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT };
-		submitInfo.waitSemaphoreCount = 1;
-		submitInfo.pWaitSemaphores = waitSemaphores;
-		submitInfo.pWaitDstStageMask = waitStages;
+		const vk::CommandBuffer currentCommandBuffer = *m_CommandBuffers[m_CurrentFrame];
+		const std::array<vk::Semaphore, 1> waitSemaphores = { *m_ImageAvailableSemaphores[m_CurrentFrame] };
+		const std::array<vk::PipelineStageFlags, 1> waitStages = { vk::PipelineStageFlagBits::eColorAttachmentOutput };
+		const std::array<vk::Semaphore, 1> signalSemaphores = { *m_RenderFinishedSemaphores[imageIndex] };
 
-		submitInfo.commandBufferCount = 1;
-		submitInfo.pCommandBuffers = &m_CommandBuffers[m_CurrentFrame];
+		submitInfo.setWaitSemaphores(waitSemaphores);
+		submitInfo.setWaitDstStageMask(waitStages);
+		submitInfo.setCommandBuffers(currentCommandBuffer);
+		submitInfo.setSignalSemaphores(signalSemaphores);
 
-		VkSemaphore signalSemaphores[] = { m_RenderFinishedSemaphores[imageIndex] };
-		submitInfo.signalSemaphoreCount = 1;
-		submitInfo.pSignalSemaphores = signalSemaphores;
+		// 提交失败会抛 vk::SystemError(等价于原来 vkQueueSubmit 返回非 VK_SUCCESS 的断言)
+		m_GraphicsQueue.submit(submitInfo, *m_InFlightFences[m_CurrentFrame]);
 
-		VkResult submitRes = vkQueueSubmit(m_GraphicsQueue, 1, &submitInfo, m_InFlightFences[m_CurrentFrame]);
-		VULCANITE_CORE_ASSERT(submitRes == VK_SUCCESS, "failed to submit draw command buffer!");
+		vk::PresentInfoKHR presentInfo{};
+		presentInfo.setWaitSemaphores(signalSemaphores);
 
-		VkPresentInfoKHR presentInfo{};
-		presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-		presentInfo.waitSemaphoreCount = 1;
-		presentInfo.pWaitSemaphores = signalSemaphores;
+		const std::array<vk::SwapchainKHR, 1> swapChains = { *m_SwapChain };
+		presentInfo.setSwapchains(swapChains);
+		presentInfo.setImageIndices(imageIndex);
 
-		VkSwapchainKHR swapChains[] = { m_SwapChain };
-		presentInfo.swapchainCount = 1;
-		presentInfo.pSwapchains = swapChains;
-		presentInfo.pImageIndices = &imageIndex;
-
-		VkResult presentRes = vkQueuePresentKHR(m_PresentQueue, &presentInfo);
-		if (presentRes == VK_ERROR_OUT_OF_DATE_KHR || presentRes == VK_SUBOPTIMAL_KHR) {
+		try {
+			const vk::Result presentRes = m_PresentQueue.presentKHR(presentInfo);
+			if (presentRes == vk::Result::eSuboptimalKHR) {
+				// 交换链过期:简单跳过重建(后续实现 swapchain recreate)
+				return;
+			}
+			VULCANITE_CORE_ASSERT(presentRes == vk::Result::eSuccess, "failed to present swap chain image!");
+		}
+		catch (const vk::OutOfDateKHRError&) {
 			// 交换链过期:简单跳过重建(后续实现 swapchain recreate)
 			return;
 		}
-		VULCANITE_CORE_ASSERT(presentRes == VK_SUCCESS, "failed to present swap chain image!");
 
 		// 本帧的绘制命令与追加游标都归零,下一帧重新收集
 		m_DrawCommands.clear();

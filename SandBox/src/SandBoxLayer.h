@@ -7,6 +7,8 @@
 
 namespace Vulcanite {
 	class Pipeline;
+	class Texture2D;
+	class Material;
 
 	// 示例层:SandBox 应用的内容都放在这里
 	class SandBoxLayer : public Layer {
@@ -25,6 +27,10 @@ namespace Vulcanite {
 
 		// 演示二:不同顶点布局(只有 vec2 位置,stride 8)+ 另一个着色器
 		Ref<Pipeline> m_PosOnlyPipeline = nullptr;
+
+		Ref<Texture2D> m_Check = nullptr;
+		Ref<Pipeline> m_TexturePipeline = nullptr;
+		Ref<Material> m_SpriteMaterial = nullptr;
 
 		// 演示:折线/曲线轮廓也进 Renderer2D 的批(三角形展开)
 		void DrawDemoPolylines();

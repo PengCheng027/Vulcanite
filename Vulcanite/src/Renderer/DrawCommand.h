@@ -5,6 +5,7 @@
 #include "Core/Base.h"
 
 #include "Renderer/Pipeline.h"
+#include "Renderer/Material.h"
 
 namespace Vulcanite {
 	/**
@@ -20,6 +21,7 @@ namespace Vulcanite {
 	 */
 	struct DrawCommand {
 		Ref<Pipeline> Pipeline = nullptr;   // 用哪条管线(为空则跳过)
+		Ref<Material> Material = nullptr;
 		uint32_t IndexCount = 0;            // 画多少个索引
 		uint32_t FirstIndex = 0;            // 在本帧索引缓冲中的起始索引(单位:个 uint32)
 		uint32_t VertexByteOffset = 0;      // 顶点缓冲中的字节偏移(适配不同 stride 的布局)

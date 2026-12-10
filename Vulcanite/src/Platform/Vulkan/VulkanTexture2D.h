@@ -2,6 +2,8 @@
 
 #include "Renderer/Texture.h"
 
+#include "Platform/Vulkan/VulkanContext.h"
+
 namespace Vulcanite {
 	class VulkanTexture2D :public Texture2D {
 	public:
@@ -26,13 +28,20 @@ namespace Vulcanite {
 
 		bool operator==(const Texture& other) const override;
 
+		const vk::raii::Sampler& GetSampler() const;
+		const vk::raii::ImageView& GetImageView() const;
 	private:
 		TextureSpecification m_TextureSpec;
 		
 		std::string m_Path;
 		bool m_IsLoaded = false;
-		uint32_t m_Width, m_Height;
-		uint32_t m_RendererID;
+		uint32_t m_Width = 0, m_Height = 0;
+		uint32_t m_RendererID = 0;
 		
+		vk::raii::Image m_TextureImage = nullptr;
+		vk::raii::ImageView m_ImageView = nullptr;
+		vk::raii::Sampler m_TextureSampler = nullptr;
+
+		vk::raii::DeviceMemory m_TextureImageMemory = nullptr;
 	};
 }
