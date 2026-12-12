@@ -8,8 +8,16 @@
 #include <utility>
 #include <ranges>
 
+#include <imgui.h>
+#include <imgui_impl_glfw.h>
+#include <imgui_impl_vulkan.h>
+
+#include "Application.h"
+
 #include "Core/Assert.h"
 #include "Core/VulLog.h"
+
+#include "ImGui/ImGuiLayer.h"
 
 #include "Platform/Vulkan/VulkanContext.h"
 #include "Platform/Vulkan/VulkanPipeline.h"
@@ -27,6 +35,8 @@ namespace Vulcanite {
 	}
 
 	VulkanContext::~VulkanContext() {
+		ShutDownImGui();
+
 		s_Instance = nullptr;
 		// 先等 GPU 完成所有已提交的命令,再让 RAII 成员按"声明逆序"自动销毁。
 		// (否则可能销毁仍在被命令缓冲使用的 framebuffer 等,触发 VUID-vkDestroyFramebuffer-framebuffer-00892)
@@ -38,7 +48,7 @@ namespace Vulcanite {
 
 	void VulkanContext::Init(int width, int height) {
 		glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-		glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
+		glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
 
 		if (!m_WindowHandle) {
 			m_WindowHandle = glfwCreateWindow(width, height, "Vulkan", nullptr, nullptr);
@@ -69,6 +79,7 @@ namespace Vulcanite {
 			CreateCommandBuffer();
 			CreateSynObjects();
 			CreateDynamicBuffers();
+			CreateImGuiContext();
 		}
 		catch (const vk::SystemError& error) {
 			VULCANITE_CORE_ERROR("Vulkan 初始化失败:{0}", error.what());
@@ -261,8 +272,11 @@ namespace Vulcanite {
 		m_Device = vk::raii::Device{ m_PhysicalDevice, createInfo };
 		VULCANITE_CORE_ASSERT(*m_Device, "failed to create logical device!");
 
-		m_GraphicsQueue = m_Device.getQueue(indices.graphicsFamily.value(), 0);
-		m_PresentQueue = m_Device.getQueue(indices.presentFamily.value(), 0);
+		m_GraphicsQueueFamily = indices.graphicsFamily.value();
+		m_PresentQueueFamily = indices.presentFamily.value();
+
+		m_GraphicsQueue = m_Device.getQueue(m_GraphicsQueueFamily, 0);
+		m_PresentQueue = m_Device.getQueue(m_PresentQueueFamily, 0);
 	}
 
 	bool VulkanContext::IsDeviceSuitable(const vk::raii::PhysicalDevice& physicalDevice) {
@@ -695,10 +709,8 @@ namespace Vulcanite {
 			VULCANITE_CORE_ASSERT(*m_InFlightFences.back(), "failed to create frame sync objects!");
 		}
 
-		for (size_t i = 0; i < imageCount; i++) {
-			m_RenderFinishedSemaphores.emplace_back(m_Device, semaphoreInfo);
-			VULCANITE_CORE_ASSERT(*m_RenderFinishedSemaphores.back(), "failed to create image render finished semaphore!");
-		}
+		// ===== 每交换链图像的同步对象(数量随 imageCount 变化)=====
+		CreatePerImageSyncObjects();
 	}
 
 	void VulkanContext::CreateDynamicBuffers() {
@@ -747,6 +759,100 @@ namespace Vulcanite {
 
 		VULCANITE_CORE_INFO("Dynamic batch buffers ready: {0} KiB vertex bytes / {1} indices per frame, {2} frames",
 			MAX_DYNAMIC_VERTEX_BYTES / 1024, MAX_DYNAMIC_INDICES, frameCount);
+	}
+
+	void VulkanContext::CreateImGuiContext() {
+		if (ImGui::GetCurrentContext() == nullptr) {
+			ImGui::CreateContext();
+		}
+
+		ImGuiIO& io = ImGui::GetIO();
+		io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+#ifdef IMGUI_HAS_DOCK
+		io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+#endif 
+
+		if (!ImGui_ImplGlfw_InitForVulkan(static_cast<GLFWwindow*>(m_WindowHandle), true)) {
+			VULCANITE_CORE_ERROR("ImGui GLFW 后端初始化失败!");
+			return;
+		}
+
+		if (m_GraphicsQueueFamily == UINT32_MAX) {
+			VULCANITE_CORE_ERROR("图形队列族索引未初始化!");
+			return;
+		}
+
+		ImGui_ImplVulkan_InitInfo info{};
+		info.ApiVersion = VK_API_VERSION_1_4;
+		info.Instance = *m_Instance;
+		info.PhysicalDevice = *m_PhysicalDevice;
+		info.Device = *m_Device;
+		info.QueueFamily = m_GraphicsQueueFamily;
+		info.Queue = *m_GraphicsQueue;
+		info.DescriptorPoolSize = 8;
+		info.MinImageCount = static_cast<uint32_t>(m_SwapChainImage.size());
+		info.ImageCount = static_cast<uint32_t>(m_SwapChainImage.size());
+		info.PipelineInfoMain.RenderPass = *m_RenderPass;
+		info.PipelineInfoMain.Subpass = 0;
+		info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+		info.UseDynamicRendering = false;
+
+		if (!ImGui_ImplVulkan_Init(&info)) {
+			VULCANITE_CORE_ERROR("ImGui Vulkan 后端初始化失败!");
+			return;
+		}
+
+		VULCANITE_CORE_INFO("ImGui initialized (ImageCount={0}, QueueFamily={1})", info.ImageCount, info.QueueFamily);
+	}
+
+	void VulkanContext::ShutDownImGui() {
+		ImGui_ImplVulkan_Shutdown();
+		ImGui_ImplGlfw_Shutdown();
+		ImGui::DestroyContext();
+	}
+
+	void VulkanContext::RecreateSwapChain() {
+		int width = 0, height = 0;
+		glfwGetFramebufferSize(m_WindowHandle, &width, &height);
+		while (width == 0 || height == 0) {
+			glfwGetFramebufferSize(m_WindowHandle, &width, &height);
+			glfwWaitEvents();
+		}
+
+		m_Device.waitIdle();
+
+		CleanupSwapChain();
+		CreateSwapChain();
+		CreateImageViews();
+		CreateFramebuffers();
+
+		CreatePerImageSyncObjects();
+
+		// 交换链图像数可能变化,ImGui 后端要同步(1.93 的接口)
+		ImGui_ImplVulkan_SetMinImageCount(static_cast<uint32_t>(m_SwapChainImage.size()));
+
+		VULCANITE_CORE_INFO("Swapchain recreated: {0}x{1}, images={2}", 
+			m_SwapChainExtent.width, m_SwapChainExtent.height, m_SwapChainImage.size());
+	}
+
+	void VulkanContext::CreatePerImageSyncObjects() {
+		m_RenderFinishedSemaphores.clear();
+		m_ImagesFlight.clear();
+
+		const size_t imageCount = m_SwapChainImage.size();
+
+		// 每张交换链图像一个"渲染完成"信号量 + 一个"该图像是否还在用"的 fence 记录
+		m_ImagesFlight.assign(imageCount, vk::Fence{});
+		m_RenderFinishedSemaphores.reserve(imageCount);
+
+		const vk::SemaphoreCreateInfo semaphoreInfo{};
+
+		for (size_t i = 0; i < imageCount; i++) {
+			m_RenderFinishedSemaphores.emplace_back(m_Device, semaphoreInfo);
+			VULCANITE_CORE_ASSERT(*m_RenderFinishedSemaphores.back(), "failed to create image render finish semaphore!");
+		}
+
+		VULCANITE_CORE_INFO("Per-image sync objects recreated: {0} images", imageCount);
 	}
 
 	void VulkanContext::DestroyDynamicBuffers() {
@@ -832,14 +938,6 @@ namespace Vulcanite {
 		if (m_DynamicIndexBuffers.empty())
 			return nullptr;
 		return *m_DynamicIndexBuffers[static_cast<size_t>(m_CurrentFrame)];
-	}
-
-	vk::Device VulkanContext::GetDevice() const {
-		return *m_Device;
-	}
-
-	vk::RenderPass VulkanContext::GetRenderPass() const {
-		return *m_RenderPass;
 	}
 
 	vk::CommandBuffer VulkanContext::GetCurrentCommandBuffer() const {
@@ -1014,38 +1112,52 @@ namespace Vulcanite {
 				s_LoggedFrames, drawnCommands, totalIndices, perCommandIndices);
 		}
 
+		if (ImGuiLayer* imgui = Application::Get().GetImGuiLayer()) {
+			imgui->Render(commandBuffer);
+		}
+
 		commandBuffer.endRenderPass();
 
 		commandBuffer.end();
 	}
 
 	void VulkanContext::DrawFrame() {
+		auto finishFrame = [this]() {
+			m_DrawCommands.clear();
+			if (!m_DynamicVertexBytesUsed.empty()) {
+				m_DynamicVertexBytesUsed[static_cast<size_t>(m_CurrentFrame)] = 0;
+				m_DynamicIndexCounts[static_cast<size_t>(m_CurrentFrame)] = 0;
+			}
+			m_CurrentFrame = (m_CurrentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
+		};
+
 		const vk::Result waitRes = m_Device.waitForFences(*m_InFlightFences[m_CurrentFrame], VK_TRUE, UINT64_MAX);
 		VULCANITE_CORE_ASSERT(waitRes == vk::Result::eSuccess, "wait for fences failed!");
 
 		uint32_t imageIndex = 0;
-		vk::Result acquireRes = vk::Result::eSuccess;
 
+		// ===== 1. 获取交换链图像(过期 → 重建,重试下一帧)=====
 		try {
-			// ResultValue<uint32_t>:异常版本下 OutOfDate 会抛 vk::OutOfDateKHRError
 			const vk::ResultValue<uint32_t> acquire = m_SwapChain.acquireNextImage(UINT64_MAX,
 				*m_ImageAvailableSemaphores[m_CurrentFrame], vk::Fence{});
-			acquireRes = acquire.result;
+
 			imageIndex = acquire.value;
+
+			// eSuboptimalKHR 不算失败:照常画,下帧靠 present 的结果触发重建
+			VULCANITE_CORE_ASSERT(acquire.result == vk::Result::eSuccess ||
+				acquire.result == vk::Result::eSuboptimalKHR,
+				"failed to acquire swap chain image!");
 		}
 		catch (const vk::OutOfDateKHRError&) {
-			return;  // 交换链过期,需重建(暂不处理)
+			RecreateSwapChain();
+			finishFrame();
+			return;
 		}
-
-		VULCANITE_CORE_ASSERT(acquireRes == vk::Result::eSuccess || acquireRes == vk::Result::eSuboptimalKHR,
-			"failed to acquire swap chain image!");
 
 		UpdateUniformBuffer(m_CurrentFrame);
 
 		// 若该图像仍被之前的帧占用,等待其完成
 		if (m_ImagesFlight[imageIndex]) {
-			// m_ImagesFlight 存的是裸句柄,直接传,不要再解引用;
-			// 与原来一样忽略这条等待的返回值(下一行会重新记录 fence)
 			(void)m_Device.waitForFences(m_ImagesFlight[imageIndex], VK_TRUE, UINT64_MAX);
 		}
 		m_ImagesFlight[imageIndex] = *m_InFlightFences[m_CurrentFrame];
@@ -1055,6 +1167,7 @@ namespace Vulcanite {
 		m_CommandBuffers[m_CurrentFrame].reset();
 		RecordCommandBuffer(*m_CommandBuffers[m_CurrentFrame], imageIndex);
 
+		// ===== 2. 提交 =====
 		vk::SubmitInfo submitInfo{};
 
 		const vk::CommandBuffer currentCommandBuffer = *m_CommandBuffers[m_CurrentFrame];
@@ -1067,9 +1180,9 @@ namespace Vulcanite {
 		submitInfo.setCommandBuffers(currentCommandBuffer);
 		submitInfo.setSignalSemaphores(signalSemaphores);
 
-		// 提交失败会抛 vk::SystemError(等价于原来 vkQueueSubmit 返回非 VK_SUCCESS 的断言)
 		m_GraphicsQueue.submit(submitInfo, *m_InFlightFences[m_CurrentFrame]);
 
+		// ===== 3. 呈现(过期/次优 → 重建)=====
 		vk::PresentInfoKHR presentInfo{};
 		presentInfo.setWaitSemaphores(signalSemaphores);
 
@@ -1079,25 +1192,21 @@ namespace Vulcanite {
 
 		try {
 			const vk::Result presentRes = m_PresentQueue.presentKHR(presentInfo);
-			if (presentRes == vk::Result::eSuboptimalKHR) {
-				// 交换链过期:简单跳过重建(后续实现 swapchain recreate)
-				return;
+			if (presentRes == vk::Result::eSuboptimalKHR ||
+				presentRes == vk::Result::eErrorOutOfDateKHR) {
+				RecreateSwapChain();
 			}
-			VULCANITE_CORE_ASSERT(presentRes == vk::Result::eSuccess, "failed to present swap chain image!");
+			else {
+				VULCANITE_CORE_ASSERT(presentRes == vk::Result::eSuccess,
+					"failed to present swap chain image!");
+			}
 		}
 		catch (const vk::OutOfDateKHRError&) {
-			// 交换链过期:简单跳过重建(后续实现 swapchain recreate)
-			return;
+			// 异常模式下 eErrorOutOfDateKHR 会走到这里
+			RecreateSwapChain();
 		}
 
-		// 本帧的绘制命令与追加游标都归零,下一帧重新收集
-		m_DrawCommands.clear();
-		if (!m_DynamicVertexBytesUsed.empty()) {
-			m_DynamicVertexBytesUsed[static_cast<size_t>(m_CurrentFrame)] = 0;
-			m_DynamicIndexCounts[static_cast<size_t>(m_CurrentFrame)] = 0;
-		}
-
-		m_CurrentFrame = (m_CurrentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
+		finishFrame();
 	}
 
 	VulkanContext* VulkanContext::Get() {

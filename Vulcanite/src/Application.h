@@ -8,6 +8,8 @@
 
 #include "Events/ApplicationEvent.h"
 
+#include "ImGui/ImGuiLayer.h"
+
 namespace Vulcanite {
 	class Application {
 	public:
@@ -23,6 +25,7 @@ namespace Vulcanite {
 
 		inline static Application& Get() { return *s_Instance; }
 		inline Window& GetWindow() { return *m_Window; }
+		inline ImGuiLayer* GetImGuiLayer() { return m_ImGuiLayer; }
 	private:
 		bool OnWindowClosed(WindowCloseEvent& e);
 
@@ -30,6 +33,8 @@ namespace Vulcanite {
 		bool m_Running = true;
 		float m_LastFrameTime = 0.0f;
 		LayerStack m_LayerStack;
+
+		ImGuiLayer* m_ImGuiLayer = nullptr;
 
 		static Application* s_Instance;
 	};

@@ -1,3 +1,6 @@
+#include <imgui.h>
+#include <imgui_impl_glfw.h>
+
 #include "Core/VulLog.h"
 #include "Core/Assert.h"
 
@@ -6,6 +9,16 @@
 #include "Events/MouseEvent.h"
 
 #include "WindowsWindow.h"
+
+namespace {
+	bool ImGuiWantsMouse() {
+		return ImGui::GetCurrentContext() != nullptr && ImGui::GetIO().WantCaptureMouse;
+	}
+
+	bool ImGuiWantsKeyboard() {
+		return ImGui::GetCurrentContext() != nullptr && ImGui::GetIO().WantCaptureKeyboard;
+	}
+}
 
 namespace Vulcanite {
 	static bool sGLFWInitialized = false;
@@ -24,7 +37,7 @@ namespace Vulcanite {
 	}
 
 	WindowsWindow::~WindowsWindow() {
-
+		m_Context.reset();
 		glfwDestroyWindow(m_Window);
 	}
 
@@ -74,6 +87,12 @@ namespace Vulcanite {
 		});
 
 		glfwSetKeyCallback(m_Window, [](GLFWwindow* window, int key, int scancode, int action, int mods) {
+			ImGui_ImplGlfw_KeyCallback(window, key, scancode, action, mods);
+
+			if (ImGuiWantsKeyboard()) {
+				return;
+			}
+
 			WindowData& data = *(WindowData*)glfwGetWindowUserPointer(window);
 
 			switch (action) {
@@ -100,6 +119,11 @@ namespace Vulcanite {
 		});
 
 		glfwSetCharCallback(m_Window, [](GLFWwindow* window, unsigned int character) {
+			ImGui_ImplGlfw_CharCallback(window, character);
+
+			if (ImGuiWantsKeyboard()) {
+				return;
+			}
 
 			WindowData& data = *(WindowData*)glfwGetWindowUserPointer(window);
 			KeyTypedEvent event(character);
@@ -107,6 +131,11 @@ namespace Vulcanite {
 		});
 
 		glfwSetMouseButtonCallback(m_Window, [](GLFWwindow* window, int button, int	action, int mods) {
+			ImGui_ImplGlfw_MouseButtonCallback(window, button, action, mods);
+
+			if (ImGuiWantsMouse()) {
+				return;
+			}
 
 			WindowData& data = *(WindowData*)glfwGetWindowUserPointer(window);
 
@@ -127,7 +156,13 @@ namespace Vulcanite {
 			}
 		});
 
-		glfwSetScrollCallback(m_Window, [](GLFWwindow* window, double xOffset, double yOffset) {
+		glfwSetScrollCallback(m_Window, [](GLFWwindow* window, double xOffset, double yOffset) {\
+			ImGui_ImplGlfw_ScrollCallback(window, xOffset, yOffset);
+
+			if (ImGuiWantsMouse()) {
+				return;
+			}
+
 			WindowData& data = *(WindowData*)glfwGetWindowUserPointer(window);
 
 			MouseScrolledEvent event((float)xOffset, (float)yOffset);
@@ -135,6 +170,12 @@ namespace Vulcanite {
 		});
 
 		glfwSetCursorPosCallback(m_Window, [](GLFWwindow* window, double xPos, double yPos) {
+			ImGui_ImplGlfw_CursorPosCallback(window, xPos, yPos);
+
+			if (ImGuiWantsMouse()) {
+				return;
+			}
+
 			WindowData& data = *(WindowData*)glfwGetWindowUserPointer(window);
 
 			MouseMovedEvent event((float)xPos, (float)yPos);

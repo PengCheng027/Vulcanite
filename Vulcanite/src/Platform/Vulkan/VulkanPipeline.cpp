@@ -115,7 +115,7 @@ namespace Vulcanite {
 
 		// 借用(不拥有):只取裸句柄,避免 RAII 误销毁上下文的对象。
 		// 创建本类自己的对象时,再向上下文借 vk::raii::Device&(见下面三个 Create*)
-		m_Device = context->GetDevice();
+		m_Device = context->GetDeviceRaii();
 		m_RenderPass = context->GetRenderPass();
 		m_Subpass = 0;
 

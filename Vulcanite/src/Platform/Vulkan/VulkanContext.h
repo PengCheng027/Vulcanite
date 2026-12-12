@@ -52,8 +52,7 @@ namespace Vulcanite {
 		vk::Buffer GetDynamicVertexBuffer() const;
 		vk::Buffer GetDynamicIndexBuffer() const;
 
-		vk::Device GetDevice() const;
-		vk::RenderPass GetRenderPass() const;
+		//vk::Device GetDevice() const;
 		vk::CommandBuffer GetCurrentCommandBuffer() const;
 
 		// ===== 拥有者引用:仅供 VulkanPipeline 用 RAII 创建构造创建自己的对象 =====
@@ -62,6 +61,7 @@ namespace Vulcanite {
 		const vk::raii::PhysicalDevice& GetPhysicalDeviceRaii() const { return m_PhysicalDevice; }
 		const vk::raii::CommandPool& GetCommandPoolRaii() const { return m_CommandPool; }
 		vk::raii::Queue& GetGraphicsQueue() { return m_GraphicsQueue; }
+		const vk::raii::RenderPass& GetRenderPass() const { return m_RenderPass; }
 		static VulkanContext* Get();
 
 		// 描述符布局:唯一真相,管线只引用不创建
@@ -127,6 +127,12 @@ namespace Vulcanite {
 
 		// 动态批缓冲:创建(含常驻映射)与销毁
 		void CreateDynamicBuffers();
+		void CreateImGuiContext();
+		void ShutDownImGui();
+
+		void RecreateSwapChain();
+		void CreatePerImageSyncObjects();
+
 		void DestroyDynamicBuffers();
 
 		void UpdateUniformBuffer(uint32_t currentImage);
@@ -220,6 +226,8 @@ namespace Vulcanite {
 		static constexpr uint32_t MAX_DYNAMIC_INDICES = 150000;
 
 		int m_CurrentFrame = 0;
+		uint32_t m_GraphicsQueueFamily = 0;
+		uint32_t m_PresentQueueFamily = 0;
 
 		UniformBufferObject m_UniBufferObject = {};
 

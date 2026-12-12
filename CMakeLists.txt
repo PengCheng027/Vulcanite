@@ -41,6 +41,43 @@ if(NOT DEFINED ENV{VULKAN_SDK})
 endif()
 find_package(Vulkan REQUIRED)
 
+# ===== 第三方库:ImGui (submodule,docking 分支) =====
+# ImGui 仓库不自带 CMakeLists,所以不能 add_subdirectory,必须显式列出源码。
+set(IMGUI_DIR ${CMAKE_SOURCE_DIR}/Vendor/imgui)
+
+if(EXISTS ${IMGUI_DIR}/imgui.cpp)
+    set(IMGUI_SOURCES
+        ${IMGUI_DIR}/imgui.cpp
+        ${IMGUI_DIR}/imgui_draw.cpp
+        ${IMGUI_DIR}/imgui_tables.cpp
+        ${IMGUI_DIR}/imgui_widgets.cpp
+        ${IMGUI_DIR}/backends/imgui_impl_glfw.cpp
+        ${IMGUI_DIR}/backends/imgui_impl_vulkan.cpp
+    )
+
+    add_library(imgui STATIC ${IMGUI_SOURCES})
+
+    target_include_directories(imgui PUBLIC
+        ${IMGUI_DIR}
+        ${IMGUI_DIR}/backends
+    )
+
+    # glfw: GLFW/glfw3.h 与链接;Vulkan::Vulkan: vulkan 头 + loader
+    target_link_libraries(imgui PUBLIC glfw Vulkan::Vulkan)
+
+    # 第三方代码不参与本项目的警告要求
+    if(MSVC)
+        target_compile_options(imgui PRIVATE /W0)
+    endif()
+
+    # 在 VS 解决方案资源管理器里归到 Vendor/imgui 分组
+    source_group(TREE ${IMGUI_DIR} PREFIX "Vendor/imgui" FILES ${IMGUI_SOURCES})
+
+    message(STATUS "ImGui: ${IMGUI_DIR}")
+else()
+    message(WARNING "未找到 Vendor/imgui,请先执行: git submodule update --init --recursive")
+endif()
+
 # ============================================================================
 #  着色器:源码收集 + 随构建自动编译(glslc)
 #    源码目录:Vulcanite/assets/shader
@@ -127,6 +164,9 @@ add_library(Vulcanite STATIC
 
 # PUBLIC:让链接引擎的目标(SandBox)自动继承依赖与 include 路径
 target_link_libraries(Vulcanite PUBLIC spdlog::spdlog glfw Vulkan::Vulkan)
+if(TARGET imgui)
+    target_link_libraries(Vulcanite PUBLIC imgui)
+endif()
 target_include_directories(Vulcanite PUBLIC
     ${CMAKE_SOURCE_DIR}/Vulcanite/src
     ${CMAKE_SOURCE_DIR}/Vendor/glm
@@ -192,6 +232,56 @@ endif()
 # ===== VS 调试时工作目录设为 exe 所在目录(相对路径 assets/... 直接命中) =====
 set_target_properties(SandBox PROPERTIES
     VS_DEBUGGER_WORKING_DIRECTORY $<TARGET_FILE_DIR:SandBox>
+)
+
+# ============================================================================
+#  独立可执行项目:VulcaniteInut (exe,可单独运行)
+#  目前只包含一个最小入口;后续可在此项目里接 ImGuiLayer / 自己的示例层。
+# ============================================================================
+file(GLOB_RECURSE VULCANITE_INUT_CPP CONFIGURE_DEPENDS
+    ${CMAKE_SOURCE_DIR}/VulcaniteInut/src/*.cpp
+)
+file(GLOB_RECURSE VULCANITE_INUT_HPP CONFIGURE_DEPENDS
+    ${CMAKE_SOURCE_DIR}/VulcaniteInut/src/*.h
+)
+
+if(NOT VULCANITE_INUT_CPP)
+    message(FATAL_ERROR "VulcaniteInut/src 下没有源码,无法创建 VulcaniteInut 可执行项目")
+endif()
+
+source_group(TREE ${CMAKE_SOURCE_DIR}/VulcaniteInut/src PREFIX "Source Files" FILES ${VULCANITE_INUT_CPP})
+source_group(TREE ${CMAKE_SOURCE_DIR}/VulcaniteInut/src PREFIX "Header Files" FILES ${VULCANITE_INUT_HPP})
+
+add_executable(VulcaniteInut
+    ${VULCANITE_INUT_CPP}
+    ${VULCANITE_INUT_HPP}
+)
+
+target_link_libraries(VulcaniteInut PRIVATE Vulcanite)
+
+# 先编译着色器,再复制资产(与 SandBox 逻辑保持一致,保证 exe 可独立运行)
+if(TARGET CompileShaders)
+    add_dependencies(VulcaniteInut CompileShaders)
+endif()
+
+add_custom_command(TARGET VulcaniteInut POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+    ${SHADER_OUT_DIR}
+    $<TARGET_FILE_DIR:VulcaniteInut>/assets/spir_v
+    COMMENT "Copying spir_v to VulcaniteInut output directory"
+)
+
+if(EXISTS ${CMAKE_SOURCE_DIR}/Vulcanite/assets/textures)
+    add_custom_command(TARGET VulcaniteInut POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+        ${CMAKE_SOURCE_DIR}/Vulcanite/assets/textures
+        $<TARGET_FILE_DIR:VulcaniteInut>/assets/textures
+        COMMENT "Copying textures to VulcaniteInut output directory"
+    )
+endif()
+
+set_target_properties(VulcaniteInut PROPERTIES
+    VS_DEBUGGER_WORKING_DIRECTORY $<TARGET_FILE_DIR:VulcaniteInut>
 )
 
 # ===== 让 VS 默认以 SandBox 作为启动项目(否则会尝试运行 Vulcanite.lib 而报"不是 Win32 程序") =====
