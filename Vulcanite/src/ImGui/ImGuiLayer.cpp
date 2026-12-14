@@ -38,6 +38,21 @@ namespace Vulcanite {
 
 	void ImGuiLayer::End() {
 		ImGui::Render();
+
+		ImDrawData* drawData = ImGui::GetDrawData();
+		if (drawData != nullptr) {
+			auto srgbToLinear = [](float c) {
+				return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+			};
+
+			for (ImDrawList* cmdList : drawData->CmdLists) {
+				for (ImDrawVert& vert : cmdList->VtxBuffer) {
+					const ImVec4 c = ImGui::ColorConvertU32ToFloat4(vert.col); // 仍是 sRGB 编码的数值
+					const ImVec4 lin(srgbToLinear(c.x), srgbToLinear(c.y), srgbToLinear(c.z), c.w);
+					vert.col = ImGui::ColorConvertFloat4ToU32(lin);
+				}
+			}
+		}
 	}
 
 	void ImGuiLayer::SetDartThemeColors() {

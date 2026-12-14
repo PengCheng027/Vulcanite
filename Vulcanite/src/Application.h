@@ -26,6 +26,7 @@ namespace Vulcanite {
 		inline static Application& Get() { return *s_Instance; }
 		inline Window& GetWindow() { return *m_Window; }
 		inline ImGuiLayer* GetImGuiLayer() { return m_ImGuiLayer; }
+		inline void Close() { m_Running = false; }
 	private:
 		bool OnWindowClosed(WindowCloseEvent& e);
 

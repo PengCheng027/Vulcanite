@@ -7,6 +7,7 @@
 #include <cstring>
 #include <utility>
 #include <ranges>
+#include <filesystem>
 
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
@@ -51,7 +52,7 @@ namespace Vulcanite {
 		glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
 
 		if (!m_WindowHandle) {
-			m_WindowHandle = glfwCreateWindow(width, height, "Vulkan", nullptr, nullptr);
+			m_WindowHandle = glfwCreateWindow(width, height, "Vulcanite Engine", nullptr, nullptr);
 		}
 
 		// RAII 的创建构造失败会抛 vk::SystemError。这里统一兜住:
@@ -771,6 +772,15 @@ namespace Vulcanite {
 #ifdef IMGUI_HAS_DOCK
 		io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
 #endif 
+
+		if (std::filesystem::exists("C:/Windows/Fonts/msyh.ttc")) {
+			io.Fonts->AddFontFromFileTTF("C:/Windows/Fonts/msyh.ttc", 18.0f, nullptr,
+				io.Fonts->GetGlyphRangesChineseFull());
+		}
+		else if (std::filesystem::exists("C:/Windows/Fonts/simhei.ttf")) {
+			io.Fonts->AddFontFromFileTTF("C:/Windows/Fonts/simhei.ttf", 18.0f, nullptr,
+				io.Fonts->GetGlyphRangesChineseFull());
+		}
 
 		if (!ImGui_ImplGlfw_InitForVulkan(static_cast<GLFWwindow*>(m_WindowHandle), true)) {
 			VULCANITE_CORE_ERROR("ImGui GLFW 后端初始化失败!");
