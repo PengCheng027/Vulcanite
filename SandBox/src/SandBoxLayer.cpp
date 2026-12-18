@@ -7,6 +7,8 @@
 #include "Renderer/RenderCommand.h"
 #include "Renderer/Renderer2D.h"
 
+#include "Application.h"
+
 #include "SandBoxLayer.h"
 
 namespace {
@@ -118,7 +120,9 @@ namespace Vulcanite {
 	}
 
 	void SandBoxLayer::OnUpdate(Timestep ts) {
-		float aspect = 1280.0f / 720.0f;
+		float windowWidth = static_cast<float>(Application::Get().GetWindow().GetWidth());
+		float windowHeight = static_cast<float>(Application::Get().GetWindow().GetHeight());
+		float aspect = windowWidth / windowHeight;
 
 		// bottom=1, top=-1 → 正交矩阵自带 Y 翻转(适配 Vulkan 的 NDC Y 轴向下)
 		// near/far 用 0.1~100 是为了覆盖 lookAt 把物体推到相机空间 z=-2 的深度

@@ -80,6 +80,7 @@ namespace Vulcanite {
 			CreateCommandBuffer();
 			CreateSynObjects();
 			CreateDynamicBuffers();
+			CreateOffscreenTarget();   // 离屏目标必须在 ImGui 初始化之前(ImGui 要采样它)
 			CreateImGuiContext();
 		}
 		catch (const vk::SystemError& error) {
@@ -511,18 +512,30 @@ namespace Vulcanite {
 		subpass.pipelineBindPoint = vk::PipelineBindPoint::eGraphics;
 		subpass.setColorAttachments(colorAttachmentRef);
 
-		vk::SubpassDependency dependency{};
-		dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
-		dependency.dstSubpass = 0;
-		dependency.srcStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput;
-		dependency.srcAccessMask = {};
-		dependency.dstStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput;
-		dependency.dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+		// 与离屏 renderPass 保持完全一致的依赖列表:
+		// renderPass 兼容性(VUID-vkCmdDrawIndexed-renderPass-02684)要求依赖数量/内容也相同,
+		// 否则用交换链 renderPass 创建的管线不能在离屏 renderPass 里使用。
+		// 依赖 1:外部 → 本 pass(颜色附件写前的可用性)
+		// 依赖 2:本 pass → 外部(把颜色附件的写释放给后续采样)
+		std::array<vk::SubpassDependency, 2> dependencies{};
+		dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+		dependencies[0].dstSubpass = 0;
+		dependencies[0].srcStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput;
+		dependencies[0].srcAccessMask = {};
+		dependencies[0].dstStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput;
+		dependencies[0].dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+
+		dependencies[1].srcSubpass = 0;
+		dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+		dependencies[1].srcStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput;
+		dependencies[1].srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+		dependencies[1].dstStageMask = vk::PipelineStageFlagBits::eFragmentShader;
+		dependencies[1].dstAccessMask = vk::AccessFlagBits::eShaderRead;
 
 		vk::RenderPassCreateInfo renderPassInfo{};
 		renderPassInfo.setAttachments(colorAttachment);
 		renderPassInfo.setSubpasses(subpass);
-		renderPassInfo.setDependencies(dependency);
+		renderPassInfo.setDependencies(dependencies);
 
 		m_RenderPass = vk::raii::RenderPass{ m_Device, renderPassInfo };
 		VULCANITE_CORE_ASSERT(*m_RenderPass, "failed to create render pass!");
@@ -799,7 +812,7 @@ namespace Vulcanite {
 		info.Device = *m_Device;
 		info.QueueFamily = m_GraphicsQueueFamily;
 		info.Queue = *m_GraphicsQueue;
-		info.DescriptorPoolSize = 8;
+		info.DescriptorPoolSize = 32;   // 字体图集 + ViewPort 纹理 + 以后可能的其它 ImGui 纹理
 		info.MinImageCount = static_cast<uint32_t>(m_SwapChainImage.size());
 		info.ImageCount = static_cast<uint32_t>(m_SwapChainImage.size());
 		info.PipelineInfoMain.RenderPass = *m_RenderPass;
@@ -812,6 +825,13 @@ namespace Vulcanite {
 			return;
 		}
 
+		// 把离屏目标注册给 ImGui(ViewPort 窗口里 ImGui::Image 用它显示场景纹理)
+		if (*m_ViewportView) {
+			m_ViewportTextureId = ImGui_ImplVulkan_AddTexture(
+				static_cast<VkImageView>(*m_ViewportView),
+				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		}
+
 		VULCANITE_CORE_INFO("ImGui initialized (ImageCount={0}, QueueFamily={1})", info.ImageCount, info.QueueFamily);
 	}
 
@@ -819,6 +839,155 @@ namespace Vulcanite {
 		ImGui_ImplVulkan_Shutdown();
 		ImGui_ImplGlfw_Shutdown();
 		ImGui::DestroyContext();
+		// 描述符集/池已随 ImGui 后端关闭一起销毁,这里只是把借用句柄置空
+		m_ViewportTextureId = VK_NULL_HANDLE;
+	}
+
+	// ============================================================================
+	//  离屏渲染目标(ViewPort 场景纹理)
+	// ============================================================================
+	void VulkanContext::CreateOffscreenTarget() {
+		if (m_ViewportExtent.width == 0 || m_ViewportExtent.height == 0) {
+			m_ViewportExtent = vk::Extent2D{ 1280, 720 };
+		}
+
+		// 格式必须与交换链一致:
+		// 现有的图形管线都是针对交换链 renderPass 创建的,renderPass 兼容性要求
+		// 附件的格式/采样数相同(VUID-vkCmdDrawIndexed-renderPass-02684)。
+		const vk::Format colorFormat = m_SwapChainImageFormat;
+
+		// 1) 图像:颜色附件 + 可采样(交换链图像没有 eSampled,所以不能直接复用它)
+		Create2DImage(m_Device, m_PhysicalDevice,
+			m_ViewportExtent.width, m_ViewportExtent.height,
+			colorFormat, vk::ImageTiling::eOptimal,
+			vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled,
+			vk::MemoryPropertyFlagBits::eDeviceLocal,
+			m_ViewportImage, m_ViewportMemory);
+
+		// 2) 视图
+		vk::ImageViewCreateInfo viewInfo{};
+		viewInfo.image = *m_ViewportImage;
+		viewInfo.viewType = vk::ImageViewType::e2D;
+		viewInfo.format = colorFormat;
+		viewInfo.subresourceRange = { vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1 };
+		m_ViewportView = vk::raii::ImageView{ m_Device, viewInfo };
+
+		// 3) 采样器:ImGui 采样用线性过滤 + 边缘钳制
+		vk::SamplerCreateInfo samplerInfo{};
+		samplerInfo.magFilter = vk::Filter::eLinear;
+		samplerInfo.minFilter = vk::Filter::eLinear;
+		samplerInfo.mipmapMode = vk::SamplerMipmapMode::eLinear;
+		samplerInfo.addressModeU = vk::SamplerAddressMode::eClampToEdge;
+		samplerInfo.addressModeV = vk::SamplerAddressMode::eClampToEdge;
+		samplerInfo.addressModeW = vk::SamplerAddressMode::eClampToEdge;
+		samplerInfo.minLod = 0.0f;
+		samplerInfo.maxLod = 0.0f;
+		m_ViewportSampler = vk::raii::Sampler{ m_Device, samplerInfo };
+
+		// 4) 专用 RenderPass:
+		//    - loadOp = clear、finalLayout = SHADER_READ_ONLY_OPTIMAL(供 ImGui 采样)
+		vk::AttachmentDescription colorAttachment{};
+		colorAttachment.format = colorFormat;
+		colorAttachment.samples = vk::SampleCountFlagBits::e1;
+		colorAttachment.loadOp = vk::AttachmentLoadOp::eClear;
+		colorAttachment.storeOp = vk::AttachmentStoreOp::eStore;
+		colorAttachment.stencilLoadOp = vk::AttachmentLoadOp::eDontCare;
+		colorAttachment.stencilStoreOp = vk::AttachmentStoreOp::eDontCare;
+		colorAttachment.initialLayout = vk::ImageLayout::eUndefined;
+		colorAttachment.finalLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+
+		vk::AttachmentReference colorAttachmentRef{};
+		colorAttachmentRef.attachment = 0;
+		colorAttachmentRef.layout = vk::ImageLayout::eColorAttachmentOptimal;
+
+		vk::SubpassDescription subpass{};
+		subpass.pipelineBindPoint = vk::PipelineBindPoint::eGraphics;
+		subpass.setColorAttachments(colorAttachmentRef);
+
+		// 依赖 1:外部 → 本 pass,确保颜色附件的写操作对后续可见
+		// 依赖 2:本 pass → 外部,把颜色附件的写释放给后面的 ImGui pass 采样
+		std::array<vk::SubpassDependency, 2> dependencies{};
+		dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+		dependencies[0].dstSubpass = 0;
+		dependencies[0].srcStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput;
+		dependencies[0].srcAccessMask = {};
+		dependencies[0].dstStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput;
+		dependencies[0].dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+
+		dependencies[1].srcSubpass = 0;
+		dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+		dependencies[1].srcStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput;
+		dependencies[1].srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+		dependencies[1].dstStageMask = vk::PipelineStageFlagBits::eFragmentShader;
+		dependencies[1].dstAccessMask = vk::AccessFlagBits::eShaderRead;
+
+		vk::RenderPassCreateInfo renderPassInfo{};
+		renderPassInfo.setAttachments(colorAttachment);
+		renderPassInfo.setSubpasses(subpass);
+		renderPassInfo.setDependencies(dependencies);
+		m_ViewportRenderPass = vk::raii::RenderPass{ m_Device, renderPassInfo };
+
+		// 5) Framebuffer
+		vk::FramebufferCreateInfo framebufferInfo{};
+		framebufferInfo.renderPass = *m_ViewportRenderPass;
+		framebufferInfo.setAttachments(*m_ViewportView);
+		framebufferInfo.width = m_ViewportExtent.width;
+		framebufferInfo.height = m_ViewportExtent.height;
+		framebufferInfo.layers = 1;
+		m_ViewportFramebuffer = vk::raii::Framebuffer{ m_Device, framebufferInfo };
+
+		VULCANITE_CORE_INFO("Offscreen target created: {0}x{1}", m_ViewportExtent.width, m_ViewportExtent.height);
+	}
+
+	void VulkanContext::DestroyOffscreenTarget() {
+		// 先注销 ImGui 纹理(释放描述符集),再销毁 imageView
+		if (m_ViewportTextureId != VK_NULL_HANDLE && ImGui::GetCurrentContext() != nullptr) {
+			ImGui_ImplVulkan_RemoveTexture(m_ViewportTextureId);
+		}
+		m_ViewportTextureId = VK_NULL_HANDLE;
+
+		// RAII:整体赋值空句柄 = 销毁旧对象
+		m_ViewportFramebuffer = vk::raii::Framebuffer{ nullptr };
+		m_ViewportRenderPass = vk::raii::RenderPass{ nullptr };
+		m_ViewportSampler = vk::raii::Sampler{ nullptr };
+		m_ViewportView = vk::raii::ImageView{ nullptr };
+		m_ViewportImage = vk::raii::Image{ nullptr };
+		m_ViewportMemory = vk::raii::DeviceMemory{ nullptr };
+	}
+
+	void VulkanContext::RecreateOffscreenTarget(vk::Extent2D extent) {
+		// 销毁前必须等 GPU 空闲(上一帧可能还在用这张图像)
+		if (*m_Device) {
+			m_Device.waitIdle();
+		}
+
+		DestroyOffscreenTarget();
+		m_ViewportExtent = extent;
+		CreateOffscreenTarget();
+
+		// 重新注册给 ImGui
+		if (ImGui::GetCurrentContext() != nullptr && *m_ViewportView) {
+			m_ViewportTextureId = ImGui_ImplVulkan_AddTexture(
+				static_cast<VkImageView>(*m_ViewportView),
+				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		}
+
+		VULCANITE_CORE_INFO("Offscreen target recreated: {0}x{1}", extent.width, extent.height);
+	}
+
+	void VulkanContext::SetViewportSize(uint32_t width, uint32_t height) {
+		if (!m_OffscreenEnabled || width == 0 || height == 0) {
+			return;
+		}
+
+		width = std::clamp(width, 1u, 8192u);
+		height = std::clamp(height, 1u, 8192u);
+
+		if (width == m_ViewportExtent.width && height == m_ViewportExtent.height) {
+			return;
+		}
+
+		RecreateOffscreenTarget(vk::Extent2D{ width, height });
 	}
 
 	void VulkanContext::RecreateSwapChain() {
@@ -1022,6 +1191,36 @@ namespace Vulcanite {
 
 		commandBuffer.begin(beginInfo);
 
+		// ===== 离屏路径:先把场景画进离屏纹理,主交换链 pass 只画 ImGui =====
+		// ViewPort 窗口里用 ImGui::Image 采样这张纹理来显示场景。
+		if (m_OffscreenEnabled && *m_ViewportRenderPass) {
+			vk::ClearValue offscreenClear = vk::ClearColorValue(0.0f, 0.0f, 0.0f, 1.0f);
+			vk::RenderPassBeginInfo offscreenInfo{};
+			offscreenInfo.renderPass = *m_ViewportRenderPass;
+			offscreenInfo.framebuffer = *m_ViewportFramebuffer;
+			offscreenInfo.renderArea = vk::Rect2D{ vk::Offset2D{ 0, 0 }, m_ViewportExtent };
+			offscreenInfo.clearValueCount = 1;
+			offscreenInfo.pClearValues = &offscreenClear;
+			commandBuffer.beginRenderPass(offscreenInfo, vk::SubpassContents::eInline);
+
+			vk::Viewport offscreenViewport{};
+			offscreenViewport.x = 0.0f;
+			offscreenViewport.y = 0.0f;
+			offscreenViewport.width = static_cast<float>(m_ViewportExtent.width);
+			offscreenViewport.height = static_cast<float>(m_ViewportExtent.height);
+			offscreenViewport.minDepth = 0.0f;
+			offscreenViewport.maxDepth = 1.0f;
+			commandBuffer.setViewport(0, offscreenViewport);
+
+			vk::Rect2D offscreenScissor{};
+			offscreenScissor.offset = vk::Offset2D{ 0, 0 };
+			offscreenScissor.extent = m_ViewportExtent;
+			commandBuffer.setScissor(0, offscreenScissor);
+
+			RecordSceneCommands(commandBuffer);
+			commandBuffer.endRenderPass();
+		}
+
 		vk::RenderPassBeginInfo renderPassInfo{};
 		renderPassInfo.renderPass = *m_RenderPass;
 		renderPassInfo.framebuffer = *m_SwapChainFramebuffers[imageIndex];
@@ -1048,6 +1247,21 @@ namespace Vulcanite {
 		scissor.extent = m_SwapChainExtent;
 		commandBuffer.setScissor(0, scissor);
 
+		// 场景绘制:离屏路径下场景已经在上面画进离屏纹理,主 pass 只画 ImGui
+		if (!m_OffscreenEnabled) {
+			RecordSceneCommands(commandBuffer);
+		}
+
+		if (ImGuiLayer* imgui = Application::Get().GetImGuiLayer()) {
+			imgui->Render(commandBuffer);
+		}
+
+		commandBuffer.endRenderPass();
+
+		commandBuffer.end();
+	}
+
+	void VulkanContext::RecordSceneCommands(vk::CommandBuffer commandBuffer) {
 		// 索引缓冲整帧共用,绑一次即可(每条命令用 FirstIndex 指向自己的区间)
 		const vk::Buffer ib = GetDynamicIndexBuffer();
 		commandBuffer.bindIndexBuffer(ib, 0, vk::IndexType::eUint32);
@@ -1121,14 +1335,6 @@ namespace Vulcanite {
 			VULCANITE_CORE_INFO("Frame {0}: {1} draw command(s), {2} indices total [per command: {3}]",
 				s_LoggedFrames, drawnCommands, totalIndices, perCommandIndices);
 		}
-
-		if (ImGuiLayer* imgui = Application::Get().GetImGuiLayer()) {
-			imgui->Render(commandBuffer);
-		}
-
-		commandBuffer.endRenderPass();
-
-		commandBuffer.end();
 	}
 
 	void VulkanContext::DrawFrame() {

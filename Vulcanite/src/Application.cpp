@@ -24,9 +24,17 @@ namespace Vulcanite {
 	}
 
 	Application:: ~Application() {
-		s_Instance = nullptr;
+		// 1) 先让所有层 OnDetach 并销毁。
+		//    必须在 s_Instance 清空、窗口/渲染器销毁之前做:
+		//    层的 OnDetach 里可能还要用 Application::Get() / GetWindow() / GraphicsContext。
+		m_LayerStack.Clear();
+		m_ImGuiLayer = nullptr;   // ImGuiLayer 也是作为普通层被删除的,避免悬空指针
 
+		// 2) 销毁渲染器资源(默认管线等),此时窗口/上下文仍存活
 		Renderer::ShutDown();
+
+		// 3) 最后清空单例;随后成员按声明逆序析构(窗口 → 图形上下文等)
+		s_Instance = nullptr;
 	}
 
 	void Application::PushLayer(Layer* layer) {

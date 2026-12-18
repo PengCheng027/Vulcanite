@@ -2,6 +2,7 @@
 
 #include <vector>
 #include <optional>
+#include <cstdint>
 
 #include <glm/glm.hpp>
 // 必须在包含 glfw3.h 之前定义,glfw3.h 才会声明 Vulkan 相关函数(glfwCreateWindowSurface 等)
@@ -70,6 +71,28 @@ namespace Vulcanite {
 
 		// 材质 set 分配(从共享池里取)
 		vk::raii::DescriptorSet CreateMaterialDescriptorSet();
+
+		// ===== 离屏渲染(ViewPort 场景纹理)=====
+		// 实现 GraphicsContext 的平台无关接口;Vulkan 细节(VkImage / RenderPass /
+		// ImGui 描述符集)全部封装在本类内部,上层(EditorLayer)不接触 Vulkan 类型。
+		void SetOffscreenEnabled(bool enabled) override { m_OffscreenEnabled = enabled; }
+		bool IsOffscreenEnabled() const { return m_OffscreenEnabled; }
+
+		// UI 层每帧调用:告诉上下文 ViewPort 需要多少像素(0 会被忽略)。
+		// 尺寸变化时在这里立即重建离屏目标(含重新注册 ImGui 纹理)。
+		void SetViewportSize(uint32_t width, uint32_t height) override;
+
+		// 离屏目标当前尺寸(场景的投影宽高比应基于它)
+		void GetViewportExtent(uint32_t& outWidth, uint32_t& outHeight) const override {
+			outWidth = m_ViewportExtent.width;
+			outHeight = m_ViewportExtent.height;
+		}
+
+		// 给 ImGui::Image 用的纹理句柄(对上层是不透明的 64 位 id;
+		// Vulkan 后端内部是 ImGui 分配的 sampled-image 描述符集)
+		uint64_t GetViewportTextureId() const override {
+			return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(m_ViewportTextureId));
+		}
 	private:
 		struct QueueFamilyIndices {
 			std::optional<uint32_t> graphicsFamily;
@@ -133,6 +156,14 @@ namespace Vulcanite {
 		void RecreateSwapChain();
 		void CreatePerImageSyncObjects();
 
+		// ===== 离屏渲染目标 =====
+		void CreateOffscreenTarget();
+		void DestroyOffscreenTarget();
+		void RecreateOffscreenTarget(vk::Extent2D extent);
+		// 录制场景绘制命令(把 m_DrawCommands 逐条画出来);
+		// 离屏路径与直接路径共用,只是调用时所在的 renderPass / viewport 不同。
+		void RecordSceneCommands(vk::CommandBuffer commandBuffer);
+
 		void DestroyDynamicBuffers();
 
 		void UpdateUniformBuffer(uint32_t currentImage);
@@ -177,6 +208,22 @@ namespace Vulcanite {
 		std::vector<vk::raii::Framebuffer> m_SwapChainFramebuffers;
 
 		vk::raii::RenderPass m_RenderPass{ nullptr };
+
+		// ===== 离屏渲染目标(ViewPort 场景纹理)=====
+		// 声明顺序保证析构逆序正确:
+		//   memory 在 image 之前 → image 先销毁再释放内存;
+		//   framebuffer 在最后       → 先销毁 framebuffer(它引用 renderPass 和 view)。
+		// 图像带 eColorAttachment | eSampled:既能当颜色附件,又能被 ImGui 采样。
+		vk::raii::DeviceMemory m_ViewportMemory{ nullptr };
+		vk::raii::Image m_ViewportImage{ nullptr };
+		vk::raii::ImageView m_ViewportView{ nullptr };
+		vk::raii::Sampler m_ViewportSampler{ nullptr };
+		vk::raii::RenderPass m_ViewportRenderPass{ nullptr };   // finalLayout = SHADER_READ_ONLY_OPTIMAL
+		vk::raii::Framebuffer m_ViewportFramebuffer{ nullptr };
+
+		vk::Extent2D m_ViewportExtent{ 1280, 720 };
+		VkDescriptorSet m_ViewportTextureId = VK_NULL_HANDLE;   // 借用:ImGui 后端拥有的描述符集
+		bool m_OffscreenEnabled = false;
 
 		// 帧级描述符布局:管线只是"引用"同一定义的布局,这里由上下文拥有,
 		// 因此管线可以从上下文里挪走(现在由 Renderer2D 创建并持有)。

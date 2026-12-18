@@ -159,10 +159,6 @@ namespace Vulcanite {
 		glfwSetScrollCallback(m_Window, [](GLFWwindow* window, double xOffset, double yOffset) {\
 			ImGui_ImplGlfw_ScrollCallback(window, xOffset, yOffset);
 
-			if (ImGuiWantsMouse()) {
-				return;
-			}
-
 			WindowData& data = *(WindowData*)glfwGetWindowUserPointer(window);
 
 			MouseScrolledEvent event((float)xOffset, (float)yOffset);

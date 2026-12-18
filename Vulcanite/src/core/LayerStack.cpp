@@ -9,10 +9,16 @@ namespace Vulcanite {
 
 	LayerStack::~LayerStack() {
 
+		Clear();   // 若 Application 已提前清理过,这里是空操作
+	}
+
+	void LayerStack::Clear() {
 		for (Layer* layer : m_Layers) {
 			layer->OnDetach();   // 让图层在销毁前释放自己持有的渲染资源
 			delete layer;
 		}
+		m_Layers.clear();
+		m_LayerInsert = m_Layers.begin();
 	}
 
 	void LayerStack::PushLayer(Layer* layer) {
