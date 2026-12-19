@@ -40,6 +40,11 @@ namespace Vulcanite {
 		virtual void SetVSync(bool enabled) = 0;
 		virtual bool IsVSync() const = 0;
 
+		// 光标捕获(用于中键拖拽平移相机等):
+		//   captured = true  → 记录当前光标在窗口内容区的位置,然后隐藏并锁定光标;
+		//   captured = false → 恢复显示光标,并把光标放回记录的位置。
+		virtual void SetCursorCaptured(bool captured) = 0;
+
 		static Window* Create(const WindowProps& props = WindowProps());
 	};
 }
