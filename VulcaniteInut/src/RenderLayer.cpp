@@ -3,6 +3,9 @@
 #include "Renderer/Renderer2D.h"
 #include "Renderer/GraphicsContext.h"
 
+#include "Scene/Components.h"
+#include "Scene/Entity.h"
+
 #include "Application.h"
 
 #include "EditorLayer.h"
@@ -30,9 +33,9 @@ namespace {
 	}
 }
 
-RenderLayer::RenderLayer(const std::string& layerName)
+RenderLayer::RenderLayer(Vulcanite::Scene& scene, const std::string& layerName)
 	:Layer(layerName) {
-
+	m_Scene = &scene;
 }
 
 RenderLayer::~RenderLayer() {
@@ -58,6 +61,20 @@ void RenderLayer::OnAttach() {
 	gridSpec.Blend = BlendMode::Alpha;
 
 	m_GridPipeline = Pipeline::CreatePipeline(gridSpec);
+
+	for (int x = 0; x < 8; ++x) {
+		for (int y = 0; y < 8; ++y) {
+			auto e = m_Scene->CreateEntity("Quad");
+			auto& tr = m_Scene->GetRegistry().get<Vulcanite::TransformComponent>(e.GetHandle());
+			tr.Translation = { -1.26f + x * 0.36f, -0.84f + y * 0.24f, 0.0f };
+			tr.Scale = { 0.18f, 0.18f, 1.0f };
+
+			const float hue = (x + y) / 14.0f;
+			const glm::vec3 rgb = HsvToRgb(hue, 0.85f, 1.0f);
+			m_Scene->GetRegistry().emplace<Vulcanite::SpriteRendererComponent>(
+				e.GetHandle(), glm::vec4{ rgb.r, rgb.g, rgb.b, 1.0f });
+		}
+	}
 }
 
 void RenderLayer::OnDetach() {
@@ -90,17 +107,13 @@ void RenderLayer::OnUpdate(Vulcanite::Timestep ts) {
 	}
 
 	// 演示场景:8×8 彩虹方块网格(用来验证离屏渲染 + ViewPort 显示)
-	const glm::mat4 transform = glm::scale(glm::mat4(1.0f), glm::vec3(0.18f));
-	for (int x = 0; x < 8; ++x) {
-		for (int y = 0; y < 8; ++y) {
-			const float fx = -1.26f + x * 0.36f;
-			const float fy = -0.84f + y * 0.24f;
+	auto& registry = m_Scene->GetRegistry();
+	for (entt::entity handle : registry.view<entt::entity>()) {
+		Entity entity(handle, m_Scene);
+		auto& transform = entity.GetComponent<TransformComponent>();
+		auto& spirte = entity.GetComponent<SpriteRendererComponent>();
 
-			const float hue = (x + y) / 14.0f;
-			const glm::vec3 rgb = HsvToRgb(hue, 0.85f, 1.0f);
-
-			Renderer2D::DrawQuad({ fx, fy, 0.0f }, { rgb.r, rgb.g, rgb.b, 1.0f }, transform);
-		}
+		Renderer2D::DrawQuad(transform.GetTransform(), spirte.GetColor());
 	}
 
 	// ===== 对焦框:仅在中键拖拽平移期间绘制,指示相机中心 =====

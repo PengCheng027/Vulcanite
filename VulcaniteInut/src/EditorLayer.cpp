@@ -90,6 +90,6 @@ void EditorLayer::OnImGuiRender() {
     }
     ImGui::End();
 
-    ImGui::Begin("Panel");
+    ImGui::Begin("Hierarchy");
     ImGui::End();
 }

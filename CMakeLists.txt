@@ -78,6 +78,29 @@ else()
     message(WARNING "未找到 Vendor/imgui,请先执行: git submodule update --init --recursive")
 endif()
 
+# ===== 第三方单头文件库:EnTT(header-only ECS)=====
+# 文件位置:Vendor/entt/entt.hpp(约 3.6MB 的合并单头文件,包含 ECS 核心 + meta 等全部模块)
+set(ENTT_DIR ${CMAKE_SOURCE_DIR}/Vendor/entt)
+set(ENTT_HEADER ${ENTT_DIR}/entt.hpp)
+
+if(EXISTS ${ENTT_HEADER})
+    # header-only:用 INTERFACE 目标承载 include 路径,不产生编译产物
+    add_library(entt INTERFACE)
+
+    # 两个 include 根都提供:
+    #   Vendor      → 支持习惯写法 #include <entt/entt.hpp>
+    #   Vendor/entt → 支持简写       #include <entt.hpp>
+    # SYSTEM:不把 EnTT 内部的模板警告带进本项目 /W3 输出
+    target_include_directories(entt SYSTEM INTERFACE
+        ${CMAKE_SOURCE_DIR}/Vendor
+        ${ENTT_DIR}
+    )
+
+    message(STATUS "EnTT: ${ENTT_HEADER}")
+else()
+    message(WARNING "未找到 Vendor/entt/entt.hpp,请把 EnTT 的单头文件放到 Vendor/entt/entt.hpp")
+endif()
+
 # ============================================================================
 #  着色器:源码收集 + 随构建自动编译(glslc)
 #    源码目录:Vulcanite/assets/shader
@@ -167,6 +190,9 @@ target_link_libraries(Vulcanite PUBLIC spdlog::spdlog glfw Vulkan::Vulkan)
 if(TARGET imgui)
     target_link_libraries(Vulcanite PUBLIC imgui)
 endif()
+if(TARGET entt)
+    target_link_libraries(Vulcanite PUBLIC entt)
+endif()
 target_include_directories(Vulcanite PUBLIC
     ${CMAKE_SOURCE_DIR}/Vulcanite/src
     ${CMAKE_SOURCE_DIR}/Vendor/glm
@@ -185,6 +211,12 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/Vendor/stb/stb_image_write.h)
 endif()
 source_group(TREE ${CMAKE_SOURCE_DIR}/Vendor/stb PREFIX "Vendor" FILES ${VULCANITE_VENDOR_HEADERS})
 target_sources(Vulcanite PRIVATE ${VULCANITE_VENDOR_HEADERS})
+
+# ===== EnTT 单头文件(仅为了在 VS 解决方案资源管理器里可见,不参与编译)=====
+if(EXISTS ${ENTT_HEADER})
+    source_group(TREE ${ENTT_DIR} PREFIX "Vendor/entt" FILES ${ENTT_HEADER})
+    target_sources(Vulcanite PRIVATE ${ENTT_HEADER})
+endif()
 
 # ============================================================================
 #  示例应用 (SandBox) —— 引擎的使用者

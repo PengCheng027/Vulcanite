@@ -29,6 +29,7 @@ namespace Vulcanite {
 
  		// 四边形:世界坐标 = transform * 单位四边形 + position
 		static void DrawQuad(const glm::vec3& position, const glm::vec4& color, const glm::mat4& transform);
+		static void DrawQuad(const glm::mat4& transform, const glm::vec4& color);
 
 		static void DrawQuadTexture(const glm::vec3& position, const glm::mat4& transform,
 			const glm::vec2& uv0 = { 0.0f,0.0f }, const glm::vec2& uv1 = { 1.0f,1.0f },

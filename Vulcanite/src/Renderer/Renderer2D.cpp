@@ -240,6 +240,23 @@ namespace Vulcanite {
 		EmitTriangle(batch, base + 2, base + 3, base + 0);
 	}
 
+	void Renderer2D::DrawQuad(const glm::mat4& transform, const glm::vec4& color) {
+		Renderer2DBatch& batch = s_Data.QuadBatch;
+		if (!EnsureCapacity(batch, 4, 6)) {
+			return;
+		}
+
+		const uint32_t base = batch.BatchMesh->GetVertexCount();
+
+		for (int i = 0; i < 4; i++) {
+			glm::vec4 worldPos = transform * s_Data.QuadVertexPositions[i];
+			EmitVertex(batch, glm::vec2(worldPos), color);
+		}
+
+		EmitTriangle(batch, base + 0, base + 1, base + 2);
+		EmitTriangle(batch, base + 2, base + 3, base + 0);
+	}
+
 	void Renderer2D::DrawQuadTexture(const glm::vec3& position, const glm::mat4& transform,
 		const glm::vec2& uv0, const glm::vec2& uv1, const glm::vec4& color) {
 		Renderer2DBatch& batch = s_Data.QuadBatch;

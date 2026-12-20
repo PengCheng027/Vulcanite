@@ -11,9 +11,10 @@ int main() {
 	Vulcanite::Log::Init();
 
 	{
+		Vulcanite::Scene scene;
 		Vulcanite::Application app;
 		app.PushLayer(new EditorLayer());
-		app.PushLayer(new RenderLayer());
+		app.PushLayer(new RenderLayer(scene));
 		app.Run();
 	}
 
