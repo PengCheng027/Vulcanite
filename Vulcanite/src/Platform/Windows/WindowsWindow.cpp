@@ -103,7 +103,7 @@ namespace Vulcanite {
 		m_Window = static_cast<GLFWwindow*>(m_Context->GetWindowHandle());
 		//glfwMakeContextCurrent(m_Window); // this function make the window in current context
 		//int status = gladLoadGLLoader((GLADloadproc)glfwGetProcAddress);
-		//HZ_CORE_ASSERT(status, "Faild to initialize Glad!");
+		glfwSetWindowTitle(m_Window, m_Data.Title.c_str());
 		glfwSetWindowUserPointer(m_Window, &m_Data); // set some information of window to use later
 		SetVSync(true);
 

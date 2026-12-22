@@ -7,7 +7,9 @@
 namespace Vulcanite {
 	class VulkanPipeline : public Pipeline {
 	public:
-		explicit VulkanPipeline(const PipelineSpe& spec);
+		// renderPass 为空时使用上下文的主 renderPass(默认行为);
+		// 传入自定义 renderPass 用于附件格式不同的目标(如 GPU 拾取的 R32_UINT ID pass)。
+		explicit VulkanPipeline(const PipelineSpe& spec, vk::RenderPass renderPass = nullptr);
 		~VulkanPipeline() override;
 
 		// ===== Pipeline 接口(平台无关)=====
@@ -16,6 +18,7 @@ namespace Vulcanite {
 		const PipelineSpe& GetSpec() const override;
 
 		vk::PipelineLayout GetLayout() const { return *m_PipelineLayout; }
+		vk::Pipeline GetPipelineHandle() const { return *m_GraphicsPipeline; }
 		void BindDescriptorSet(vk::CommandBuffer cmd, vk::DescriptorSet set, uint32_t firstSet = 0) const;
 
 		// 这条管线的 pipeline layout 是否包含 set 1(材质)。

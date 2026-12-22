@@ -53,6 +53,11 @@ namespace Vulcanite {
 	struct SpriteRendererComponent {
 		glm::vec4 Color{ 1.0f,1.0f,1.0f,1.0f };
 
+		// ===== 拾取/渲染共用的可见性与排序 =====
+		bool Visible = true;       // 运行时隐藏:不画,也不参与 GPU 拾取
+		int SortingLayer = 0;      // 图层:大的画在上面
+		int OrderInLayer = 0;      // 同层内顺序:大的画在上面(后画的覆盖先画的)
+
 		SpriteRendererComponent() = default;
 		SpriteRendererComponent(const glm::vec4& color) :Color(color) {}
 		SpriteRendererComponent(const SpriteRendererComponent&) = default;

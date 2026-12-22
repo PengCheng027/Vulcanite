@@ -104,7 +104,7 @@ namespace {
 }
 
 namespace Vulcanite {
-	VulkanPipeline::VulkanPipeline(const PipelineSpe& spec)
+	VulkanPipeline::VulkanPipeline(const PipelineSpe& spec, vk::RenderPass renderPass)
 		:m_Spec(spec) {
 		VulkanContext* context = VulkanContext::Get();
 		// VulkanContext 析构第一步就把单例指针清空了,这里必须判空
@@ -116,7 +116,10 @@ namespace Vulcanite {
 		// 借用(不拥有):只取裸句柄,避免 RAII 误销毁上下文的对象。
 		// 创建本类自己的对象时,再向上下文借 vk::raii::Device&(见下面三个 Create*)
 		m_Device = context->GetDeviceRaii();
-		m_RenderPass = context->GetRenderPass();
+		m_RenderPass = renderPass;
+		if (!m_RenderPass) {
+			m_RenderPass = context->GetRenderPass();   // 默认:上下文的主 renderPass
+		}
 		m_Subpass = 0;
 
 		VULCANITE_CORE_ASSERT(spec.Layout.GetStride() > 0, "PipelineSpe::Layout 未设置!");

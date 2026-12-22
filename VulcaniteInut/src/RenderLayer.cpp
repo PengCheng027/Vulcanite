@@ -11,31 +11,10 @@
 #include "EditorLayer.h"
 #include "RenderLayer.h"
 
-namespace {
-	// HSV → RGB(h ∈ [0,1] 色相,s 饱和度,v 明度,均 ∈ [0,1])
-	glm::vec3 HsvToRgb(float h, float s, float v) {
-		float r = v, g = v, b = v;
-		float i = floorf(h * 6.0f);
-		float f = h * 6.0f - i;
-		float p = v * (1.0f - s);
-		float q = v * (1.0f - s * f);
-		float t = v * (1.0f - s * (1.0f - f));
+// HSV → RGB 与演示实体的创建已移到 VulcanInutApp.cpp(场景内容归 Scene/App 管,RenderLayer 只负责画)
 
-		switch (static_cast<int>(i) % 6) {
-		case 0: r = v; g = t; b = p; break;
-		case 1: r = q; g = v; b = p; break;
-		case 2: r = p; g = v; b = t; break;
-		case 3: r = p; g = q; b = v; break;
-		case 4: r = t; g = p; b = v; break;
-		case 5: r = v; g = p; b = q; break;
-		}
-		return { r, g, b };
-	}
-}
-
-RenderLayer::RenderLayer(Vulcanite::Scene& scene, const std::string& layerName)
-	:Layer(layerName) {
-	m_Scene = &scene;
+RenderLayer::RenderLayer(Vulcanite::SceneManager& scenes, const std::string& layerName)
+	:Layer(layerName), m_Scenes(&scenes) {
 }
 
 RenderLayer::~RenderLayer() {
@@ -62,22 +41,24 @@ void RenderLayer::OnAttach() {
 
 	m_GridPipeline = Pipeline::CreatePipeline(gridSpec);
 
-	for (int x = 0; x < 8; ++x) {
-		for (int y = 0; y < 8; ++y) {
-			auto e = m_Scene->CreateEntity("Quad");
-			auto& tr = m_Scene->GetRegistry().get<Vulcanite::TransformComponent>(e.GetHandle());
-			tr.Translation = { -1.26f + x * 0.36f, -0.84f + y * 0.24f, 0.0f };
-			tr.Scale = { 0.18f, 0.18f, 1.0f };
+	// ===== 选中高亮专用管线:片元输出 alpha=0.35,开启 alpha 混合与后面的场景颜色混合 =====
+	// 顶点布局与 Renderer2D::Vertex 一致(28 字节 stride),颜色来自顶点色。
+	PipelineSpe selectionSpec;
+	selectionSpec.VertexShaderPath   = "assets/spir_v/shader_selection.vert.spv";
+	selectionSpec.FragmentShaderPath = "assets/spir_v/shader_selection.frag.spv";
+	selectionSpec.Layout = BufferLayout{
+		VertexAttribute(ShaderDataType::Float2, "m_Pos"),
+		VertexAttribute(ShaderDataType::Float3, "m_Color"),
+		VertexAttribute(ShaderDataType::Float2, "m_UV"),
+	};
+	selectionSpec.SampleCount = 1;
+	selectionSpec.Blend = BlendMode::Alpha;   // src*a + dst*(1-a)
 
-			const float hue = (x + y) / 14.0f;
-			const glm::vec3 rgb = HsvToRgb(hue, 0.85f, 1.0f);
-			m_Scene->GetRegistry().emplace<Vulcanite::SpriteRendererComponent>(
-				e.GetHandle(), glm::vec4{ rgb.r, rgb.g, rgb.b, 1.0f });
-		}
-	}
+	m_SelectionPipeline = Pipeline::CreatePipeline(selectionSpec);
 }
 
 void RenderLayer::OnDetach() {
+	m_SelectionPipeline = nullptr;
 	m_GridPipeline = nullptr;
 }
 
@@ -106,14 +87,42 @@ void RenderLayer::OnUpdate(Vulcanite::Timestep ts) {
 		Renderer2D::SetQuadPipeline(scenePipeline);                    // 恢复默认管线,后面画场景物体
 	}
 
-	// 演示场景:8×8 彩虹方块网格(用来验证离屏渲染 + ViewPort 显示)
-	auto& registry = m_Scene->GetRegistry();
-	for (entt::entity handle : registry.view<entt::entity>()) {
-		Entity entity(handle, m_Scene);
-		auto& transform = entity.GetComponent<TransformComponent>();
-		auto& spirte = entity.GetComponent<SpriteRendererComponent>();
+	// 演示场景:8×8 彩虹方块网格(实体由 VulcanInutApp 在创建 Scene 时生成)
+	// 每帧向 SceneManager 要当前活动场景;绘制顺序来自 Scene::BuildRenderQueue()
+	// (与 GPU 拾取构建 PickBatch 共用同一份顺序:可见 + 按 SortingLayer/OrderInLayer 从底到顶)
+	Scene* scene = m_Scenes->GetActiveScene();
+	if (scene != nullptr) {
+		for (entt::entity handle : scene->BuildRenderQueue()) {
+			Entity entity(handle, scene);
+			auto& transform = entity.GetComponent<TransformComponent>();
+			auto& sprite = entity.GetComponent<SpriteRendererComponent>();
 
-		Renderer2D::DrawQuad(transform.GetTransform(), spirte.GetColor());
+			Renderer2D::DrawQuad(transform.GetTransform(), sprite.GetColor());
+		}
+
+		// ===== 选中高亮:用和选中实体完全相同的 Transform 再画一个浅蓝色 Quad 覆盖它 =====
+		// 位置/旋转/缩放都来自同一个 TransformComponent::GetTransform() → 大小完全一致。
+		// 画在所有场景实体之后,所以在最上层(后面有中键平移对焦框时仍会叠在它上面)。
+		if (SelectedEntity != entt::null && scene->GetRegistry().valid(SelectedEntity)) {
+			auto& registry = scene->GetRegistry();
+			if (registry.all_of<TransformComponent, SpriteRendererComponent>(SelectedEntity)) {
+				const auto& selTransform = registry.get<TransformComponent>(SelectedEntity);
+				const auto& selSprite = registry.get<SpriteRendererComponent>(SelectedEntity);
+				if (selSprite.Visible && m_SelectionPipeline != nullptr) {
+					// 开启 BlendMode::Alpha 与后面已画好的场景颜色混合 → 不会完全盖住原方块。
+					// 用 DrawQuadTexture 传入 UV 0..1:selection 片元着色器靠局部 UV 计算边框位置。
+					// (颜色是线性值,写到 sRGB 附件显示出来是淡蓝/亮金黄)
+					Ref<Pipeline> scenePipeline = Renderer2D::GetQuadPipeline();   // 默认管线(记住以便恢复)
+					Renderer2D::SetQuadPipeline(m_SelectionPipeline);            // 先把场景实体按默认管线 flush
+					Renderer2D::DrawQuadTexture(
+						{ 0.0f, 0.0f, 0.0f },
+						selTransform.GetTransform(),
+						glm::vec2(0.0f, 0.0f), glm::vec2(1.0f, 1.0f),
+						glm::vec4{ 0.50f, 0.78f, 1.0f, 1.0f });
+					Renderer2D::SetQuadPipeline(scenePipeline);                  // 高亮按 selection 管线 flush,恢复默认
+				}
+			}
+		}
 	}
 
 	// ===== 对焦框:仅在中键拖拽平移期间绘制,指示相机中心 =====

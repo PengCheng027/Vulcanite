@@ -5,6 +5,8 @@
 #include "Core/Base.h"
 
 namespace Vulcanite {
+	struct PickBatch;
+
 	// 图形上下文抽象:与具体图形 API(Vulkan / D3D...)无关。
 	// 应用/编辑器层只通过这个接口访问渲染相关的上下文能力。
 	class GraphicsContext {
@@ -33,6 +35,12 @@ namespace Vulcanite {
 		// 具体含义由后端决定(Vulkan 为 VkDescriptorSet,D3D 为对应的描述符句柄),
 		// 上层只把它当作一个不透明的 64 位 id 传递。
 		virtual uint64_t GetViewportTextureId() const = 0;
+
+		// ===== GPU 拾取(鼠标点击选对象)=====
+		// 把 batch 里的几何按当前相机投影渲染进 R32_UINT 的 ID 目标,再读回 (px,py) 处的一个像素。
+		// px/py 为离屏目标的实际像素坐标(左上角为原点);返回本次 batch 的实体序号 1..N,0 = 未命中。
+		// 仅做一次性的 GPU 提交(阻塞到读回完成),不改变场景的最终颜色输出。
+		virtual uint32_t PickPixel(uint32_t px, uint32_t py, const PickBatch& batch) = 0;
 
 		static Scope<GraphicsContext> Create(void* windowHandle = nullptr);
 	};

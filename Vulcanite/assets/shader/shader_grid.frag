@@ -52,7 +52,10 @@ float FocusFrame(vec2 p, vec2 feather) {
 void main() {
     // ===== 对焦框模式:fragUV.x ∈ [1, 2] =====
     // 由 DrawQuadTexture(uv0=(1,0), uv1=(2,1)) 标记;网格背景用普通 DrawQuad,UV 为 0。
-    if (fragUV.x >= 1.0) {
+    // 注意:阈值不能取 1.0 —— 对焦框最左边一列的 UV.x 正好是 1.0,插值的浮点误差会让它
+    // 偶发落进网格分支(该 Quad 的顶点色是白色 → 左边缘出现一条亮竖线)。
+    // 取 0.5 作阈值,离 0(网格)和 1(对焦框)都留有余量。
+    if (fragUV.x > 0.5) {
         vec2 p = vec2((fragUV.x - 1.0) * 2.0 - 1.0,   // 框内 [-1,1](左 → 右)
                       fragUV.y * 2.0 - 1.0);          // (上 → 下)
         vec2 feather = fwidth(p) * 0.75;              // 抗锯齿宽度约 0.75px

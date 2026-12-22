@@ -15,6 +15,7 @@
 
 #include "Renderer/DrawCommand.h"
 #include "Renderer/GraphicsContext.h"
+#include "Renderer/Picking.h"
 
 namespace Vulcanite {
 	class VulkanPipeline;   // 具体实现,定义在 Platform/Vulkan/VulkanPipeline.h
@@ -93,6 +94,13 @@ namespace Vulcanite {
 		uint64_t GetViewportTextureId() const override {
 			return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(m_ViewportTextureId));
 		}
+
+		// ===== GPU 拾取:一次性 ID pass + 单像素读回 =====
+		// 把 batch 的几何用当前 viewProj 画进 R32_UINT 目标(按 batch 顺序,后者覆盖前者),
+		// 再把 (px,py) 像素的 uint 读回。0 = 没命中,1..N = batch.Targets[id-1]。
+		// 阻塞式(提交后等队列空闲),只在鼠标点击时调用;不改变场景最终画面。
+		uint32_t PickPixel(uint32_t px, uint32_t py, const PickBatch& batch) override;
+
 	private:
 		struct QueueFamilyIndices {
 			std::optional<uint32_t> graphicsFamily;
@@ -160,6 +168,10 @@ namespace Vulcanite {
 		void CreateOffscreenTarget();
 		void DestroyOffscreenTarget();
 		void RecreateOffscreenTarget(vk::Extent2D extent);
+
+		// ===== GPU 拾取目标(ID 缓冲)=====
+		void CreatePickTarget();
+		void DestroyPickTarget();
 		// 录制场景绘制命令(把 m_DrawCommands 逐条画出来);
 		// 离屏路径与直接路径共用,只是调用时所在的 renderPass / viewport 不同。
 		void RecordSceneCommands(vk::CommandBuffer commandBuffer);
@@ -220,6 +232,19 @@ namespace Vulcanite {
 		vk::raii::Sampler m_ViewportSampler{ nullptr };
 		vk::raii::RenderPass m_ViewportRenderPass{ nullptr };   // finalLayout = SHADER_READ_ONLY_OPTIMAL
 		vk::raii::Framebuffer m_ViewportFramebuffer{ nullptr };
+
+		// ===== GPU 拾取目标(ID pass: R32_UINT)=====
+		// 声明顺序保证析构逆序: staging buffer → staging memory → pipeline → framebuffer →
+		// renderPass → view → image → memory,所有依赖都先于被依赖者销毁。
+		vk::raii::DeviceMemory m_PickMemory{ nullptr };
+		vk::raii::Image m_PickImage{ nullptr };
+		vk::raii::ImageView m_PickView{ nullptr };
+		vk::raii::RenderPass m_PickRenderPass{ nullptr };   // finalLayout = TRANSFER_SRC_OPTIMAL
+		vk::raii::Framebuffer m_PickFramebuffer{ nullptr };
+		Scope<VulkanPipeline> m_PickPipeline;               // 只与 m_PickRenderPass 兼容的管线
+		vk::raii::DeviceMemory m_PickStagingMemory{ nullptr };
+		vk::raii::Buffer m_PickStagingBuffer{ nullptr };
+		void* m_PickStagingMapped = nullptr;
 
 		vk::Extent2D m_ViewportExtent{ 1280, 720 };
 		VkDescriptorSet m_ViewportTextureId = VK_NULL_HANDLE;   // 借用:ImGui 后端拥有的描述符集

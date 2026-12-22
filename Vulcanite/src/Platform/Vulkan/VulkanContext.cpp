@@ -52,7 +52,7 @@ namespace Vulcanite {
 		glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
 
 		if (!m_WindowHandle) {
-			m_WindowHandle = glfwCreateWindow(width, height, "Vulcanite Engine", nullptr, nullptr);
+			m_WindowHandle = glfwCreateWindow(width, height, "", nullptr, nullptr);
 		}
 
 		// RAII 的创建构造失败会抛 vk::SystemError。这里统一兜住:
@@ -936,6 +936,9 @@ namespace Vulcanite {
 		framebufferInfo.layers = 1;
 		m_ViewportFramebuffer = vk::raii::Framebuffer{ m_Device, framebufferInfo };
 
+		// ID 拾取目标与 ViewPort 同尺寸,随离屏目标一起创建/重建/销毁
+		CreatePickTarget();
+
 		VULCANITE_CORE_INFO("Offscreen target created: {0}x{1}", m_ViewportExtent.width, m_ViewportExtent.height);
 	}
 
@@ -946,6 +949,9 @@ namespace Vulcanite {
 		}
 		m_ViewportTextureId = VK_NULL_HANDLE;
 
+		// 拾取目标也属于离屏 ViewPort 的一部分,一起销毁
+		DestroyPickTarget();
+
 		// RAII:整体赋值空句柄 = 销毁旧对象
 		m_ViewportFramebuffer = vk::raii::Framebuffer{ nullptr };
 		m_ViewportRenderPass = vk::raii::RenderPass{ nullptr };
@@ -953,6 +959,215 @@ namespace Vulcanite {
 		m_ViewportView = vk::raii::ImageView{ nullptr };
 		m_ViewportImage = vk::raii::Image{ nullptr };
 		m_ViewportMemory = vk::raii::DeviceMemory{ nullptr };
+	}
+
+	// ===== GPU 拾取目标(ID 缓冲: R32_UINT)=====
+	void VulkanContext::CreatePickTarget() {
+		DestroyPickTarget();
+
+		if (m_ViewportExtent.width == 0 || m_ViewportExtent.height == 0) {
+			return;
+		}
+
+		const vk::Format idFormat = vk::Format::eR32Uint;
+		const vk::FormatFeatureFlags features = m_PhysicalDevice.getFormatProperties(idFormat).optimalTilingFeatures;
+		if (!(features & vk::FormatFeatureFlagBits::eColorAttachment)) {
+			VULCANITE_CORE_ERROR("GPU 拾取不可用: 设备不支持 R32_UINT 颜色附件");
+			return;
+		}
+
+		// 1) ID 图像: color attachment + transfer src(读回用)
+		Create2DImage(m_Device, m_PhysicalDevice,
+			m_ViewportExtent.width, m_ViewportExtent.height,
+			idFormat, vk::ImageTiling::eOptimal,
+			vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc,
+			vk::MemoryPropertyFlagBits::eDeviceLocal,
+			m_PickImage, m_PickMemory);
+
+		vk::ImageViewCreateInfo viewInfo{};
+		viewInfo.image = *m_PickImage;
+		viewInfo.viewType = vk::ImageViewType::e2D;
+		viewInfo.format = idFormat;
+		viewInfo.subresourceRange = { vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1 };
+		m_PickView = vk::raii::ImageView{ m_Device, viewInfo };
+
+		// 2) 专用 RenderPass:清成 0;结束后自动转到 TRANSFER_SRC_OPTIMAL 供 copy
+		vk::AttachmentDescription colorAttachment{};
+		colorAttachment.format = idFormat;
+		colorAttachment.samples = vk::SampleCountFlagBits::e1;
+		colorAttachment.loadOp = vk::AttachmentLoadOp::eClear;
+		colorAttachment.storeOp = vk::AttachmentStoreOp::eStore;
+		colorAttachment.stencilLoadOp = vk::AttachmentLoadOp::eDontCare;
+		colorAttachment.stencilStoreOp = vk::AttachmentStoreOp::eDontCare;
+		colorAttachment.initialLayout = vk::ImageLayout::eUndefined;
+		colorAttachment.finalLayout = vk::ImageLayout::eTransferSrcOptimal;
+
+		vk::AttachmentReference colorAttachmentRef{};
+		colorAttachmentRef.attachment = 0;
+		colorAttachmentRef.layout = vk::ImageLayout::eColorAttachmentOptimal;
+
+		vk::SubpassDescription subpass{};
+		subpass.pipelineBindPoint = vk::PipelineBindPoint::eGraphics;
+		subpass.setColorAttachments(colorAttachmentRef);
+
+		std::array<vk::SubpassDependency, 2> dependencies{};
+		dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+		dependencies[0].dstSubpass = 0;
+		dependencies[0].srcStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput;
+		dependencies[0].srcAccessMask = {};
+		dependencies[0].dstStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput;
+		dependencies[0].dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+
+		dependencies[1].srcSubpass = 0;
+		dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+		dependencies[1].srcStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput;
+		dependencies[1].srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+		dependencies[1].dstStageMask = vk::PipelineStageFlagBits::eTransfer;
+		dependencies[1].dstAccessMask = vk::AccessFlagBits::eTransferRead;
+
+		vk::RenderPassCreateInfo renderPassInfo{};
+		renderPassInfo.setAttachments(colorAttachment);
+		renderPassInfo.setSubpasses(subpass);
+		renderPassInfo.setDependencies(dependencies);
+		m_PickRenderPass = vk::raii::RenderPass{ m_Device, renderPassInfo };
+
+		// 3) Framebuffer
+		vk::FramebufferCreateInfo framebufferInfo{};
+		framebufferInfo.renderPass = *m_PickRenderPass;
+		framebufferInfo.setAttachments(*m_PickView);
+		framebufferInfo.width = m_ViewportExtent.width;
+		framebufferInfo.height = m_ViewportExtent.height;
+		framebufferInfo.layers = 1;
+		m_PickFramebuffer = vk::raii::Framebuffer{ m_Device, framebufferInfo };
+
+		// 4) 读回用的 staging buffer(4 字节,host-visible + host-coherent,常驻映射)
+		CreateBuffer(m_Device, m_PhysicalDevice, sizeof(uint32_t), vk::BufferUsageFlagBits::eTransferDst,
+			vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+			m_PickStagingBuffer, m_PickStagingMemory);
+		m_PickStagingMapped = m_PickStagingMemory.mapMemory(0, sizeof(uint32_t));
+
+		// 5) 拾取管线:只属于 m_PickRenderPass(附件格式/合并规则与其他 pass 不兼容)
+		PipelineSpe pickSpec;
+		pickSpec.VertexShaderPath = "assets/spir_v/shader_pick.vert.spv";
+		pickSpec.FragmentShaderPath = "assets/spir_v/shader_pick.frag.spv";
+		pickSpec.Layout = BufferLayout{
+			VertexAttribute(ShaderDataType::Float2, "m_Pos"),
+			VertexAttribute(ShaderDataType::Float2, "m_UV"),
+			VertexAttribute(ShaderDataType::Int, "m_EntityId"),
+		};
+		pickSpec.Cull = CullMode::None;          // 镜像缩放等也不应被裁掉
+		pickSpec.SampleCount = 1;
+		pickSpec.Blend = BlendMode::None;        // R32_UINT 颜色附件不支持混合
+		pickSpec.DepthTest = false;
+		pickSpec.DepthWrite = false;
+		// Bindings 留空 → 默认绑定:只有 set 0 的相机 UBO(与场景共用同一份 viewProj)
+
+		m_PickPipeline = CreateScope<VulkanPipeline>(pickSpec, *m_PickRenderPass);
+		if (!m_PickPipeline->IsValid()) {
+			VULCANITE_CORE_ERROR("GPU 拾取管线创建失败");
+			m_PickPipeline.reset();
+			return;
+		}
+
+		VULCANITE_CORE_INFO("Pick target created: {0}x{1} (R32_UINT)", m_ViewportExtent.width, m_ViewportExtent.height);
+	}
+
+	void VulkanContext::DestroyPickTarget() {
+		m_PickStagingMapped = nullptr;
+		m_PickStagingBuffer = vk::raii::Buffer{ nullptr };
+		m_PickStagingMemory = vk::raii::DeviceMemory{ nullptr };
+		m_PickPipeline.reset();
+		m_PickFramebuffer = vk::raii::Framebuffer{ nullptr };
+		m_PickRenderPass = vk::raii::RenderPass{ nullptr };
+		m_PickView = vk::raii::ImageView{ nullptr };
+		m_PickImage = vk::raii::Image{ nullptr };
+		m_PickMemory = vk::raii::DeviceMemory{ nullptr };
+	}
+
+	uint32_t VulkanContext::PickPixel(uint32_t px, uint32_t py, const PickBatch& batch) {
+		if (!m_PickPipeline || !m_PickPipeline->IsValid() || !*m_PickFramebuffer || m_PickStagingMapped == nullptr) {
+			return 0;
+		}
+		if (batch.Vertices.empty() || batch.Indices.empty()) {
+			return 0;
+		}
+		if (px >= m_ViewportExtent.width || py >= m_ViewportExtent.height) {
+			return 0;
+		}
+
+		// 一次性提交:先等 GPU 空闲(上一帧可能还在用动态缓冲;也保证可安全覆写 staging)
+		m_Device.waitIdle();
+
+		// 把当前 viewProj(Renderer2D::BeginSence 经 SetUniBufferObject 设置的)写进本帧 UBO
+		memcpy(m_UniformBuffersMapped[m_CurrentFrame], &m_UniBufferObject, sizeof(m_UniBufferObject));
+
+		// 拾取几何追加到本帧动态缓冲的 arena(场景命令用的偏移都在它之前,不受影响;
+		// DrawFrame 末尾会把本帧的 bytesUsed 归零)
+		uint32_t vertexByteOffset = 0;
+		uint32_t firstIndex = 0;
+		if (!AppendDynamicGeometry(batch.Vertices.data(),
+				static_cast<vk::DeviceSize>(batch.Vertices.size()) * sizeof(PickVertex),
+				batch.Indices.data(),
+				static_cast<vk::DeviceSize>(batch.Indices.size()) * sizeof(uint32_t),
+				vertexByteOffset, firstIndex)) {
+			VULCANITE_CORE_ERROR("GPU 拾取失败: 动态几何缓冲容量不足");
+			return 0;
+		}
+
+		vk::raii::CommandBuffer cmd = BeginSingleTimeCommands(m_Device, m_CommandPool);
+
+		// ---- ID pass ----
+		vk::ClearValue pickClear = vk::ClearColorValue(std::array<uint32_t, 4>{ 0, 0, 0, 0 });
+		vk::RenderPassBeginInfo rp{};
+		rp.renderPass = *m_PickRenderPass;
+		rp.framebuffer = *m_PickFramebuffer;
+		rp.renderArea = vk::Rect2D{ vk::Offset2D{ 0, 0 }, m_ViewportExtent };
+		rp.clearValueCount = 1;
+		rp.pClearValues = &pickClear;
+		cmd.beginRenderPass(rp, vk::SubpassContents::eInline);
+
+		vk::Viewport viewport{ 0.0f, 0.0f,
+			static_cast<float>(m_ViewportExtent.width), static_cast<float>(m_ViewportExtent.height), 0.0f, 1.0f };
+		cmd.setViewport(0, viewport);
+		cmd.setScissor(0, vk::Rect2D{ vk::Offset2D{ 0, 0 }, m_ViewportExtent });
+
+		// 注意:VulkanPipeline::Bind() 用的是上下文“主命令缓冲”,这里直接绑我们的一次性 cmd
+		cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, m_PickPipeline->GetPipelineHandle());
+		m_PickPipeline->BindDescriptorSet(cmd, *m_DescriptorSets[m_CurrentFrame], 0);
+		cmd.bindVertexBuffers(0, GetDynamicVertexBuffer(), static_cast<vk::DeviceSize>(vertexByteOffset));
+		cmd.bindIndexBuffer(GetDynamicIndexBuffer(), 0, vk::IndexType::eUint32);
+		cmd.drawIndexed(static_cast<uint32_t>(batch.Indices.size()), 1, firstIndex, 0, 0);
+
+		cmd.endRenderPass();
+
+		// ---- 让颜色附件写入对 transfer read 可见 ----
+		vk::ImageMemoryBarrier barrier{};
+		barrier.srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+		barrier.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+		barrier.oldLayout = vk::ImageLayout::eTransferSrcOptimal;
+		barrier.newLayout = vk::ImageLayout::eTransferSrcOptimal;
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.image = *m_PickImage;
+		barrier.subresourceRange = { vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1 };
+		cmd.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
+			vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, barrier);
+
+		// ---- 拷贝 1×1 像素 → staging ----
+		vk::BufferImageCopy region{};
+		region.bufferOffset = 0;
+		region.bufferRowLength = 0;
+		region.bufferImageHeight = 0;
+		region.imageSubresource = { vk::ImageAspectFlagBits::eColor, 0, 0, 1 };
+		region.imageOffset = vk::Offset3D{ static_cast<int32_t>(px), static_cast<int32_t>(py), 0 };
+		region.imageExtent = vk::Extent3D{ 1, 1, 1 };
+		cmd.copyImageToBuffer(*m_PickImage, vk::ImageLayout::eTransferSrcOptimal, *m_PickStagingBuffer, region);
+
+		// ---- end + submit + waitIdle ----
+		EndSingleTimeCommands(m_GraphicsQueue, std::move(cmd));
+
+		// staging 是 host-coherent,直接读即可;0 = 没命中
+		return *static_cast<const uint32_t*>(m_PickStagingMapped);
 	}
 
 	void VulkanContext::RecreateOffscreenTarget(vk::Extent2D extent) {
