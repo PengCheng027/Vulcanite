@@ -291,6 +291,11 @@ add_executable(VulcaniteInut
 
 target_link_libraries(VulcaniteInut PRIVATE Vulcanite)
 
+# 允许 VulcaniteInut 源码用项目相对路径包含自己的头文件,例如 "Window/EditorWindow.h"。
+# (带引号的 include 先相对“当前文件所在目录”找,所以子文件夹里的 .cpp 直接写 "Window/EditorWindow.h"
+#  是找不到的;加上 src 作为 include 根之后就能解析)
+target_include_directories(VulcaniteInut PRIVATE ${CMAKE_SOURCE_DIR}/VulcaniteInut/src)
+
 # 先编译着色器,再复制资产(与 SandBox 逻辑保持一致,保证 exe 可独立运行)
 if(TARGET CompileShaders)
     add_dependencies(VulcaniteInut CompileShaders)

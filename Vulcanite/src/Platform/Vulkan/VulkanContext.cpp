@@ -23,6 +23,7 @@
 #include "Platform/Vulkan/VulkanContext.h"
 #include "Platform/Vulkan/VulkanPipeline.h"
 #include "Platform/Vulkan/VulkanMaterial.h"
+#include "Platform/Vulkan/VulkanTexture2D.h"
 
 namespace Vulcanite {
 	// 注:静态四边形数据已移除。几何数据由应用层(Renderer2D)每帧通过
@@ -1168,6 +1169,41 @@ namespace Vulcanite {
 
 		// staging 是 host-coherent,直接读即可;0 = 没命中
 		return *static_cast<const uint32_t*>(m_PickStagingMapped);
+	}
+
+	uint64_t VulkanContext::RegisterImGuiTexture(const Ref<Texture2D>& texture) {
+		if (!texture || !texture->IsLoaded()) {
+			VULCANITE_CORE_ERROR("RegisterImGuiTexture: texture is null or not loaded");
+			return 0;
+		}
+		if (ImGui::GetCurrentContext() == nullptr) {
+			VULCANITE_CORE_ERROR("RegisterImGuiTexture called before ImGui context exists: {0}", texture->GetPath());
+			return 0;
+		}
+
+		// 图像的解码、上传、Vulkan image/view 的生命周期已经由 Texture2D::Create(path)
+		// (实际类型 VulkanTexture2D)负责。这里只把它的 ImageView 注册成 ImGui 的
+		// sampled-image 描述符集 —— 不再重复创建 image / staging buffer。
+		const auto* vulkanTexture = dynamic_cast<const VulkanTexture2D*>(texture.get());
+		if (vulkanTexture == nullptr) {
+			VULCANITE_CORE_ERROR("RegisterImGuiTexture: texture is not a VulkanTexture2D: {0}", texture->GetPath());
+			return 0;
+		}
+
+		VkDescriptorSet descriptorSet = ImGui_ImplVulkan_AddTexture(
+			static_cast<VkImageView>(*vulkanTexture->GetImageView()),
+			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		if (descriptorSet == VK_NULL_HANDLE) {
+			VULCANITE_CORE_ERROR("ImGui_ImplVulkan_AddTexture failed: {0}", texture->GetPath());
+			return 0;
+		}
+
+		const uint64_t id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(descriptorSet));
+		// 延长纹理生命周期到上下文析构之后(见 m_ImGuiTextures 声明处注释)
+		m_ImGuiTextures.push_back(texture);
+		VULCANITE_CORE_INFO("ImGui texture registered: {0} ({1}x{2}, id=0x{3:x})",
+			texture->GetPath(), texture->GetWidth(), texture->GetHeight(), id);
+		return id;
 	}
 
 	void VulkanContext::RecreateOffscreenTarget(vk::Extent2D extent) {

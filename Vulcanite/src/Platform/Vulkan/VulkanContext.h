@@ -3,6 +3,7 @@
 #include <vector>
 #include <optional>
 #include <cstdint>
+#include <memory>
 
 #include <glm/glm.hpp>
 // 必须在包含 glfw3.h 之前定义,glfw3.h 才会声明 Vulkan 相关函数(glfwCreateWindowSurface 等)
@@ -94,6 +95,11 @@ namespace Vulcanite {
 		uint64_t GetViewportTextureId() const override {
 			return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(m_ViewportTextureId));
 		}
+
+		// 把已经由 Texture2D::Create(path) 创建好的纹理注册成 ImGui 纹理:
+		// 仅取它的 ImageView 调 ImGui_ImplVulkan_AddTexture,不重复加载或上传图像。
+		// 返回不透明 64 位 id(ImTextureID);texture 本身由调用方持有。
+		uint64_t RegisterImGuiTexture(const Ref<Texture2D>& texture) override;
 
 		// ===== GPU 拾取:一次性 ID pass + 单像素读回 =====
 		// 把 batch 的几何用当前 viewProj 画进 R32_UINT 目标(按 batch 顺序,后者覆盖前者),
@@ -248,6 +254,10 @@ namespace Vulcanite {
 
 		vk::Extent2D m_ViewportExtent{ 1280, 720 };
 		VkDescriptorSet m_ViewportTextureId = VK_NULL_HANDLE;   // 借用:ImGui 后端拥有的描述符集
+		// 已通过 RegisterImGuiTexture 注册给 ImGui 的 Texture2D(持有 Ref)。
+		// 这些图像可能仍被 GPU 采样:成员在 ~VulkanContext 的 waitIdle() 之后才析构,
+		// 所以即使 CreateNodeWindow 先销毁,也不会提前释放正在使用的图像内存。
+		std::vector<Ref<Texture2D>> m_ImGuiTextures;
 		bool m_OffscreenEnabled = false;
 
 		// 帧级描述符布局:管线只是"引用"同一定义的布局,这里由上下文拥有,

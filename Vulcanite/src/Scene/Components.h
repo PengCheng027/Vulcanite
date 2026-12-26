@@ -65,11 +65,22 @@ namespace Vulcanite {
 		const glm::vec4& GetColor() const { return Color; }
 	};
 
+	struct CameraComponent {
+		enum class ProjectionType { Orthographic, Perspective };
+
+		ProjectionType Projection = ProjectionType::Orthographic;   // 目前只实现正交
+		float OrthographicSize = 0.9f;    // 正交相机的垂直半高(世界单位):可见高度 = 2 * size
+		float NearClip = -1.0f;           // 2D 走 z=0 的平面,沿用现有 OrthographicCamera 的 -1..1
+		float FarClip  =  1.0f;
+		float Fov = 60.0f;                // 透视(以后实现)用
+		bool Primary = true;              // 是否场景的主相机
+	};
+
 	template<typename... Component>
 	struct ComponentGroup {
 
 	};
 
 	using AllComponents =
-		ComponentGroup<TransformComponent,SpriteRendererComponent>;
+		ComponentGroup<TransformComponent, SpriteRendererComponent, CameraComponent>;
 }

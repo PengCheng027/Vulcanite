@@ -2,6 +2,7 @@
 #include <string>
 #include <vector>
 
+#include <glm/glm.hpp>
 #include <entt/entt.hpp>
 
 #include "Core/UUID.h"
@@ -31,6 +32,17 @@ namespace Vulcanite {
 		// 渲染队列:所有可见 Sprite,按 (SortingLayer, OrderInLayer) 从小到大 = 从底到顶。
 		// RenderLayer 画场景、GPU 拾取构建 PickBatch 共用这同一份顺序,保证"看到什么就点到什么"。
 		std::vector<entt::entity> BuildRenderQueue() const;
+
+		// ===== 场景相机(CameraComponent 挂在 Entity 上)=====
+		// 返回第一个 CameraComponent::Primary == true 的实体;没有则返回 entt::null。
+		entt::entity GetPrimaryCameraEntity() const;
+
+		// view = inverse(相机的平移 * 旋转)   (相机自己的 TransformComponent,忽略 Scale)
+		glm::mat4 GetCameraView(entt::entity camera) const;
+
+		// viewProj = ortho(view) * view;aspect = 渲染目标宽/高(如 ViewPortWidth/ViewPortHeight)。
+		// 只实现正交投影(ProjectionType::Perspective 暂未支持)。
+		glm::mat4 GetCameraViewProjection(entt::entity camera, float aspect) const;
 
 	private:
 		entt::registry m_Registry;

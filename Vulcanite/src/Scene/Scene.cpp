@@ -1,5 +1,8 @@
 #include <algorithm>
 
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
+
 #include "Scene/Entity.h"
 #include "Scene/Scene.h"
 #include "Scene/Components.h"
@@ -78,5 +81,40 @@ namespace Vulcanite {
 		});
 
 		return queue;
+	}
+
+	entt::entity Scene::GetPrimaryCameraEntity() const {
+		auto view = m_Registry.view<CameraComponent>();
+		for (entt::entity e : view) {
+			if (view.get<CameraComponent>(e).Primary) {
+				return e;
+			}
+		}
+		return entt::null;
+	}
+
+	glm::mat4 Scene::GetCameraView(entt::entity camera) const {
+		const auto& tr = m_Registry.get<TransformComponent>(camera);
+
+		// 相机世界姿态 = 平移 * 旋转(和 OrthographicCamera::RecalculateViewMatrix 一致;Scale 不影响视野)
+		const glm::mat4 world = glm::translate(glm::mat4(1.0f), tr.Translation)
+			* glm::toMat4(glm::quat(tr.Rotation));
+
+		return glm::inverse(world);
+	}
+
+	glm::mat4 Scene::GetCameraViewProjection(entt::entity camera, float aspect) const {
+		const auto& cam = m_Registry.get<CameraComponent>(camera);
+		if (aspect <= 0.0f) {
+			aspect = 1.0f;
+		}
+
+		// 正交通视锥:高度 = 2*OrthographicSize,宽度 = 高度*aspect
+		const float halfH = cam.OrthographicSize;
+		const float halfW = halfH * aspect;
+
+		// 沿用现有 OrthographicCamera 的 Y 翻转约定(bottom=+halfH, top=-halfH)
+		const glm::mat4 proj = glm::ortho(-halfW, halfW, halfH, -halfH, cam.NearClip, cam.FarClip);
+		return proj * GetCameraView(camera);
 	}
 }

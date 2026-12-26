@@ -110,9 +110,9 @@ namespace Vulcanite {
 		// 窗口图标(标题栏左上角 + 任务栏):优先相对 exe 工作目录的资源,
 		// 找不到时再试仓库根目录的相对路径(方便从项目根目录直接启动时也能显示)。
 		// 同时加载 16×16 与 32×32 两种尺寸。
-		if (!SetWindowIconFromRoot(m_Window, "assets/textures/") &&
-			!SetWindowIconFromRoot(m_Window, "Vulcanite/assets/textures/")) {
-			VULCANITE_CORE_WARN("无法加载窗口图标: assets/textures/vulcanite_icon.png");
+		if (!SetWindowIconFromRoot(m_Window, "assets/textures/icons/") &&
+			!SetWindowIconFromRoot(m_Window, "Vulcanite/assets/textures/icons/")) {
+			VULCANITE_CORE_WARN("无法加载窗口图标: assets/textures/icons/vulcanite_icon.png");
 		}
 
 		// Set GLFW callbacks

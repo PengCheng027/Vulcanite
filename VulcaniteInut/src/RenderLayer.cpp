@@ -123,6 +123,40 @@ void RenderLayer::OnUpdate(Vulcanite::Timestep ts) {
 				}
 			}
 		}
+
+		// ===== 游戏相机 Gizmo:在编辑器视角里框出它可观察的 XY 平面范围 =====
+		// 正交相机在自身局部空间的可见范围:高 = 2*OrthographicSize,宽 = 高*aspect。
+		// 用相机实体的世界姿态(平移*旋转,忽略 Scale)把四角变换到世界坐标,再用线框画出来。
+		// LineBatch 会在 EndSence 时(所有四边形之后)绘制 → 线框压在场景图形之上、始终可见。
+		const float aspect = (ViewPortHeight > 0.0f) ? (ViewPortWidth / ViewPortHeight) : 1.0f;
+		auto cameraView = scene->GetRegistry().view<CameraComponent, TransformComponent>();
+		for (entt::entity camEntity : cameraView) {
+			const auto& cam = cameraView.get<CameraComponent>(camEntity);
+			const auto& camTransform = cameraView.get<TransformComponent>(camEntity);
+
+			const float halfH = cam.OrthographicSize;
+			const float halfW = halfH * aspect;
+
+			const glm::mat4 camWorld =
+				glm::translate(glm::mat4(1.0f), camTransform.Translation) *
+				glm::toMat4(glm::quat(camTransform.Rotation));
+
+			const glm::vec4 localCorners[4] = {
+				{ -halfW, -halfH, 0.0f, 1.0f },
+				{  halfW, -halfH, 0.0f, 1.0f },
+				{  halfW,  halfH, 0.0f, 1.0f },
+				{ -halfW,  halfH, 0.0f, 1.0f },
+			};
+			glm::vec3 corners[4];
+			for (int i = 0; i < 4; ++i) {
+				const glm::vec4 world = camWorld * localCorners[i];
+				corners[i] = { world.x, world.y, 0.0f };
+			}
+
+			// 亮青绿色线框,2 逻辑像素宽(世界线宽 = 像素数 / 编辑器 zoom → 不随缩放变粗变细)
+			Renderer2D::DrawPolyline(corners, 4, 2.0f / zoom,
+				glm::vec4{ 0.30f, 0.95f, 0.78f, 1.0f }, true);
+		}
 	}
 
 	// ===== 对焦框:仅在中键拖拽平移期间绘制,指示相机中心 =====
