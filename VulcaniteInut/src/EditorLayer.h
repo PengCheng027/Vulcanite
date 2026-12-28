@@ -1,6 +1,8 @@
 #pragma once
 
+#include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "Core/Layer.h"
@@ -24,13 +26,34 @@ inline entt::entity SelectedEntity = entt::null;
 
 class EditorLayer :public Vulcanite::Layer {
 public:
-	explicit EditorLayer(EditorWindowList& windows, const std::string& name = "EditorLayer");
+	// 场景保存/关闭由 VulcanInutApp 注入(它持有 SceneManager / 默认路径);
+	// EditorLayer 负责菜单、顶部场景标签栏 UI。
+	using MenuAction = std::function<void()>;
+	using SceneSaveAction = std::function<bool(Vulcanite::UUID)>;
+	using SceneCloseAction = std::function<void(Vulcanite::UUID)>;
+
+	explicit EditorLayer(EditorWindowList& windows, Vulcanite::SceneManager& scenes,
+		MenuAction onSaveScene = {}, SceneSaveAction onSaveSceneById = {}, SceneCloseAction onCloseScene = {},
+		const std::string& name = "EditorLayer");
 	~EditorLayer();
 	void OnAttach() override;
 	void OnDetach() override;
 	void OnImGuiRender() override;
 
 private:
+	// 顶部场景标签栏(Godot 风格:多场景同时打开、dirty 标记、关闭按钮)
+	void DrawSceneTabs();
+	void DrawCloseSceneConfirm();
+
+	MenuAction m_OnSaveScene;
+	SceneSaveAction m_OnSaveSceneById;
+	SceneCloseAction m_OnCloseScene;
+	Vulcanite::SceneManager* m_Scenes = nullptr;
+
+	Vulcanite::UUID m_PendingCloseScene = Vulcanite::UUID(0);   // 待确认关闭的 dirty 场景
+	Vulcanite::UUID m_LastActiveSceneInTabBar = Vulcanite::UUID(0);
+	std::string m_CloseSceneError;
+
 	// 由窗口(GraphicsContext)持有;窗口在 Application 的成员析构顺序里晚于 LayerStack,
 	// 所以本层 OnDetach 执行时它仍然有效。
 	// 保存下来是为了不在 OnDetach 里调用 Application::Get()(此时 s_Instance 已为空)。

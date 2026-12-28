@@ -16,6 +16,9 @@ namespace Vulcanite {
 		Scene* GetActiveScene();
 		void SetActiveScene(UUID sceneId);
 
+		// 当前已加载(打开)的全部场景,供编辑器场景标签栏枚举。
+		const std::vector<Scope<Scene>>& GetLoadedScenes() const { return m_Scenes; }
+
 		Scene* LoadScene(const std::string& path);
 		bool SaveScene(Scene& scene, const std::string& path = "");
 		void CloseScene(UUID sceneId);

@@ -1,5 +1,12 @@
+#include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <filesystem>
 #include <memory>
+#include <string>
+#include <system_error>
+
+#include "Core/VulLog.h"
 
 #include "EditorLayer.h"
 #include "Node/NodeLibrary.h"
@@ -9,13 +16,42 @@
 #include "Window/Hierarchy.h"
 #include "Window/Inspector.h"
 #include "Window/ViewPort.h"
+#include "Window/FileManager.h"
 
 #include "Scene/Components.h"
 #include "Scene/Entity.h"
 #include "Scene/SceneManager.h"
+#include "Scene/SceneSerializer.h"
 #include "Core/EntryPoint.h"
 
 namespace {
+	// 默认场景文件,相对可执行文件的工作目录(通常为 bin/Debug)。
+	// 场景内容仍是 JSON,使用 Vulcanite 自定义扩展名 .vucs(file manager 只显示 .vucs 文件)
+	constexpr const char* kDefaultScenePath = "assets/scenes/default.vucs";
+
+	// 同一个场景文件可能以相对路径 / 绝对路径、不同斜杠形式出现;
+	// 比较时统一:绝对化 → lexically_normal → 统一 / → 小写。
+	std::string NormalizePathKey(const std::string& filePath) {
+		if (filePath.empty()) {
+			return {};
+		}
+		std::error_code ec;
+		std::filesystem::path normalized = std::filesystem::absolute(std::filesystem::path(filePath), ec);
+		if (ec) {
+			normalized = std::filesystem::path(filePath);
+		}
+		normalized = normalized.lexically_normal();
+		const std::u8string utf8 = normalized.generic_u8string();
+		std::string key(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+		std::transform(key.begin(), key.end(), key.begin(),
+			[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		return key;
+	}
+
+	bool SameScenePath(const std::string& a, const std::string& b) {
+		return !a.empty() && !b.empty() && NormalizePathKey(a) == NormalizePathKey(b);
+	}
+
 	// HSV → RGB(h ∈ [0,1] 色相,s 饱和度,v 明度,均 ∈ [0,1])
 	glm::vec3 HsvToRgb(float h, float s, float v) {
 		float r = v, g = v, b = v;
@@ -66,13 +102,24 @@ class VulcanInutApp :public Vulcanite::Application {
 public:
 	VulcanInutApp(const Vulcanite::ApplicationSpecification& spec)
 		:Application(spec) {
-		// 场景数据由 SceneManager 拥有;在 Layer 显示之前创建好默认场景
-		Vulcanite::Scene& scene = m_SceneManager.CreateScene("Default");
-		//PopulateDemoScene(scene);
+		// 场景数据由 SceneManager 拥有。启动时优先加载上次保存的默认场景文件;
+		// 首次运行(文件不存在)或加载失败时,回退到空的 Default 场景(给它同样的默认保存路径)。
+		std::error_code fsError;
+		Vulcanite::Scene* scene = nullptr;
+		if (std::filesystem::exists(kDefaultScenePath, fsError) && !fsError) {
+			scene = m_SceneManager.LoadScene(kDefaultScenePath);
+		}
+		if (scene == nullptr) {
+			Vulcanite::Scene& created = m_SceneManager.CreateScene("Default");
+			created.SetFilePath(kDefaultScenePath);
+			//PopulateDemoScene(created);
+		}
 
 		// ===== 集中管理所有编辑器窗口:所有权在这里,EditorLayer 只按顺序调用 DrawWindowList() =====
 		// 顺序 = 每帧绘制顺序;每个窗口自己负责 ImGui::Begin/End 与内容。
-		m_Windows.push_back(std::make_unique<ViewPortWindow>(m_SceneManager));
+		// Viewport 的 .vucs 文件拖放:鼠标释放时回调 App → 反序列化并替换当前场景
+		m_Windows.push_back(std::make_unique<ViewPortWindow>(m_SceneManager,
+			[this](const std::string& path) { LoadSceneFromFile(path); }));
 
 		// CreateNodeWindow:默认关闭,点 Hierarchy 的 + 时打开;
 		// ShowInWindowMenu() 为 false → 不会出现在「窗口」菜单里。
@@ -82,13 +129,167 @@ public:
 
 		m_Windows.push_back(std::make_unique<HierarchyWindow>(m_SceneManager, m_NodeLibrary, *createNodeWindowPtr));
 		m_Windows.push_back(std::make_unique<InspectorWindow>(m_SceneManager, m_NodeLibrary));
+		m_Windows.push_back(std::make_unique<FileManagerWindow>("",
+			[this](const std::string& directory, const std::string& name, std::string& outPath, std::string& error) {
+				return CreateProjectScene(directory, name, outPath, error);
+			},
+			[this](const std::string& path) { return LoadSceneFromFile(path); },
+			[this](const std::string& path, std::string& error) { return DeleteProjectScene(path, error); }));
 		m_Windows.push_back(std::move(createNodeWindow));
 
-		PushLayer(new EditorLayer(m_Windows));
+		// 文件菜单只保留「保存场景」;场景标签栏负责切换/关闭打开的多个场景
+		PushLayer(new EditorLayer(m_Windows, m_SceneManager,
+			[this]() { SaveActiveScene(); },
+			[this](Vulcanite::UUID id) { return SaveSceneByUuid(id); },
+			[this](Vulcanite::UUID id) { CloseSceneByUuid(id); }));
 		// RenderLayer 只持 Manager 指针,每帧用 GetActiveScene() 取当前场景(以后切换场景自动生效)
 		PushLayer(new RenderLayer(m_SceneManager));
 	}
+
 private:
+	bool SaveSceneByUuid(Vulcanite::UUID sceneId) {
+		Vulcanite::Scene* scene = m_SceneManager.GetScene(sceneId);
+		if (scene == nullptr) {
+			return false;
+		}
+		if (scene->GetFilePath().empty()) {
+			scene->SetFilePath(kDefaultScenePath);
+		}
+		// SaveScene 会创建缺少的父目录(assets/scenes),成功后把路径记录到 Scene 并 MarkSaved
+		return m_SceneManager.SaveScene(*scene);
+	}
+
+	void SaveActiveScene() {
+		Vulcanite::Scene* scene = m_SceneManager.GetActiveScene();
+		if (scene == nullptr) {
+			VULCANITE_CORE_ERROR("Save scene failed: no active scene");
+			return;
+		}
+		if (!SaveSceneByUuid(scene->GetUUID())) {
+			VULCANITE_CORE_ERROR("Save scene failed: {0}", scene->GetFilePath());
+		}
+	}
+
+	// 打开 .vucs 文件(拖放到 Viewport / 双击 FileManager / 右键打开)。
+	// 已打开的路径不重复加载,只切换 active 标签;新路径会追加为新标签,不再关闭旧场景。
+	bool LoadSceneFromFile(const std::string& path) {
+		if (path.empty()) {
+			return false;
+		}
+
+		for (const auto& scene : m_SceneManager.GetLoadedScenes()) {
+			if (scene != nullptr && SameScenePath(scene->GetFilePath(), path)) {
+				if (m_SceneManager.GetActiveScene() != scene.get()) {
+					m_SceneManager.SetActiveScene(scene->GetUUID());
+					SelectedEntity = entt::null;
+				}
+				return true;
+			}
+		}
+
+		// LoadScene 在失败(文件损坏/不存在等)时返回 nullptr,且不会改动当前活动场景
+		Vulcanite::Scene* loaded = m_SceneManager.LoadScene(path);
+		if (loaded == nullptr) {
+			VULCANITE_CORE_ERROR("Loading scene failed: {0}", path);
+			return false;
+		}
+		SelectedEntity = entt::null;   // 旧实体/旧场景的选中项不再有效
+		return true;
+	}
+
+	// 关闭一个打开的场景标签。关闭 active 时切换到另一个已打开场景;没有其它场景则新建空的 Default。
+	void CloseSceneByUuid(Vulcanite::UUID sceneId) {
+		Vulcanite::Scene* scene = m_SceneManager.GetScene(sceneId);
+		if (scene == nullptr) {
+			return;
+		}
+		const bool wasActive = m_SceneManager.GetActiveScene() == scene;
+
+		Vulcanite::Scene* fallback = nullptr;
+		if (wasActive) {
+			for (const auto& loaded : m_SceneManager.GetLoadedScenes()) {
+				if (loaded != nullptr && loaded.get() != scene) {
+					fallback = loaded.get();
+					break;
+				}
+			}
+		}
+
+		m_SceneManager.CloseScene(sceneId);
+
+		if (wasActive) {
+			SelectedEntity = entt::null;
+			if (fallback != nullptr) {
+				m_SceneManager.SetActiveScene(fallback->GetUUID());
+			} else {
+				Vulcanite::Scene& fresh = m_SceneManager.CreateScene("Default");
+				fresh.SetFilePath(kDefaultScenePath);
+			}
+		}
+	}
+
+	// FileManager 右键「新建场景」:在指定文件夹下生成一个空的 .vucs 场景文件(不自动打开)。
+	bool CreateProjectScene(const std::string& directory, const std::string& sceneName,
+		std::string& outPath, std::string& error) {
+		std::error_code ec;
+		const std::filesystem::path dir(directory);
+		if (directory.empty() || !std::filesystem::is_directory(dir, ec) || ec) {
+			error = "目标文件夹不存在";
+			return false;
+		}
+
+		const std::filesystem::path target = dir / (sceneName + ".vucs");
+		if (std::filesystem::exists(target, ec) && !ec) {
+			error = "同名场景文件已存在: " + sceneName + ".vucs";
+			return false;
+		}
+
+		Vulcanite::Scene scene(sceneName);
+		Vulcanite::SceneSerializer serializer(scene);
+		const std::string targetPath = target.string();
+		if (!serializer.Serialize(targetPath)) {
+			error = "写入场景文件失败";
+			return false;
+		}
+
+		outPath = targetPath;
+		VULCANITE_CORE_INFO("Scene created: {0}", targetPath);
+		return true;
+	}
+
+	// FileManager 右键「删除场景」:删除磁盘文件;若已作为标签打开则先关闭。
+	// 已打开且 dirty 的场景不直接删除,避免悄悄丢未保存修改。
+	bool DeleteProjectScene(const std::string& path, std::string& error) {
+		Vulcanite::Scene* loaded = nullptr;
+		for (const auto& scene : m_SceneManager.GetLoadedScenes()) {
+			if (scene != nullptr && SameScenePath(scene->GetFilePath(), path)) {
+				loaded = scene.get();
+				break;
+			}
+		}
+		if (loaded != nullptr && loaded->IsDirty()) {
+			error = "该场景有未保存修改,请先在标签页中保存或关闭后再删除";
+			return false;
+		}
+
+		std::error_code ec;
+		const bool removed = std::filesystem::remove(std::filesystem::path(path), ec);
+		if (ec) {
+			error = "删除场景文件失败: " + ec.message();
+			return false;
+		}
+		if (!removed) {
+			error = "场景文件不存在";
+			return false;
+		}
+
+		if (loaded != nullptr) {
+			CloseSceneByUuid(loaded->GetUUID());
+		}
+		VULCANITE_CORE_INFO("Scene deleted: {0}", path);
+		return true;
+	}
+
 	Vulcanite::SceneManager m_SceneManager;
 	NodeLibrary m_NodeLibrary;    // 节点类型登记表(每种类型一个 Node 原型;图标纹理随原型加载)
 	EditorWindowList m_Windows;   // App 集中拥有:ViewPort / Hierarchy / Inspector ...

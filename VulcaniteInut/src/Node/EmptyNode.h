@@ -8,5 +8,5 @@ public:
 	~EmptyNode() override;
 
 	Vulcanite::Entity AddNode(Vulcanite::Scene& scene) const override;
-	void DrawInspectors(Vulcanite::Scene& scene, Vulcanite::Entity entity) const override;
+	bool DrawInspectors(Vulcanite::Scene& scene, Vulcanite::Entity entity) const override;
 };

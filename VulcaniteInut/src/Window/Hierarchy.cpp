@@ -90,7 +90,7 @@ void HierarchyWindow::DrawWindowList() {
                 }
 
                 // 按实体查回创建它时使用的 Node 原型,读取该类型自己的 16×16 图标纹理
-                const Node* nodeType = m_NodeLibrary != nullptr ? m_NodeLibrary->FindNodeType(e) : nullptr;
+                const Node* nodeType = m_NodeLibrary != nullptr ? m_NodeLibrary->FindNodeType(*scene, e) : nullptr;
                 const uint64_t iconTexture = nodeType != nullptr ? nodeType->GetIconTextureID() : 0;
                 const ImVec2 iconTopLeft(rowTopLeft.x + 8.0f, rowTopLeft.y + (rowHeight - iconSize) * 0.5f);
                 if (iconTexture != 0) {

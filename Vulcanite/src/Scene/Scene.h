@@ -29,6 +29,12 @@ namespace Vulcanite {
 		const std::string& GetFilePath() const;
 		void SetFilePath(const std::string& filePath);
 
+		// ===== 编辑器 dirty 状态(运行时,不写入 .vucs)=====
+		// 创建/删除实体、修改 Scene 名以及 Inspector 编辑会标脏;保存成功或反序列化完成会清脏。
+		bool IsDirty() const { return m_Dirty; }
+		void MarkDirty() { m_Dirty = true; }
+		void MarkSaved() { m_Dirty = false; }
+
 		// 渲染队列:所有可见 Sprite,按 (SortingLayer, OrderInLayer) 从小到大 = 从底到顶。
 		// RenderLayer 画场景、GPU 拾取构建 PickBatch 共用这同一份顺序,保证"看到什么就点到什么"。
 		std::vector<entt::entity> BuildRenderQueue() const;
@@ -49,5 +55,6 @@ namespace Vulcanite {
 		std::string m_Name;
 		std::string m_FilePath;
 		UUID m_UUID;
+		bool m_Dirty = false;
 	};
 }

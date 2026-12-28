@@ -101,6 +101,23 @@ else()
     message(WARNING "未找到 Vendor/entt/entt.hpp,请把 EnTT 的单头文件放到 Vendor/entt/entt.hpp")
 endif()
 
+# ===== 第三方库:nlohmann/json(git submodule,header-only)=====
+# 子模块路径:Vendor/json(source: https://github.com/nlohmann/json.git, 固定在 v3.12.0)
+# 头文件入口:single_include/nlohmann/json.hpp → 支持 #include <nlohmann/json.hpp>
+# 初始化/更新子模块:git submodule update --init --recursive
+set(NLOHMANN_JSON_DIR ${CMAKE_SOURCE_DIR}/Vendor/json)
+set(NLOHMANN_JSON_INCLUDE_DIR ${NLOHMANN_JSON_DIR}/single_include)
+set(NLOHMANN_JSON_HEADER ${NLOHMANN_JSON_INCLUDE_DIR}/nlohmann/json.hpp)
+
+if(EXISTS ${NLOHMANN_JSON_HEADER})
+    add_library(nlohmann_json INTERFACE)
+    # SYSTEM:不把 nlohmann/json 内部的模板警告带进本项目输出
+    target_include_directories(nlohmann_json SYSTEM INTERFACE ${NLOHMANN_JSON_INCLUDE_DIR})
+    message(STATUS "nlohmann/json: ${NLOHMANN_JSON_HEADER}")
+else()
+    message(WARNING "未找到 Vendor/json/single_include/nlohmann/json.hpp,请执行: git submodule update --init --recursive")
+endif()
+
 # ============================================================================
 #  着色器:源码收集 + 随构建自动编译(glslc)
 #    源码目录:Vulcanite/assets/shader
@@ -193,6 +210,9 @@ endif()
 if(TARGET entt)
     target_link_libraries(Vulcanite PUBLIC entt)
 endif()
+if(TARGET nlohmann_json)
+    target_link_libraries(Vulcanite PUBLIC nlohmann_json)
+endif()
 target_include_directories(Vulcanite PUBLIC
     ${CMAKE_SOURCE_DIR}/Vulcanite/src
     ${CMAKE_SOURCE_DIR}/Vendor/glm
@@ -216,6 +236,12 @@ target_sources(Vulcanite PRIVATE ${VULCANITE_VENDOR_HEADERS})
 if(EXISTS ${ENTT_HEADER})
     source_group(TREE ${ENTT_DIR} PREFIX "Vendor/entt" FILES ${ENTT_HEADER})
     target_sources(Vulcanite PRIVATE ${ENTT_HEADER})
+endif()
+
+# ===== nlohmann/json 单头文件(仅为了在 VS 解决方案资源管理器里可见,不参与编译)=====
+if(EXISTS ${NLOHMANN_JSON_HEADER})
+    source_group(TREE ${NLOHMANN_JSON_DIR} PREFIX "Vendor/json" FILES ${NLOHMANN_JSON_HEADER})
+    target_sources(Vulcanite PRIVATE ${NLOHMANN_JSON_HEADER})
 endif()
 
 # ============================================================================

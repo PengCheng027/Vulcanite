@@ -27,9 +27,11 @@ void InspectorWindow::DrawWindowList() {
         if (scene != nullptr && SelectedEntity != entt::null && scene->GetRegistry().valid(SelectedEntity)) {
             // Inspector 不再判断实体上挂了哪些组件、也不判断 NodeType:
             // 找到创建该实体的 Node 原型,由对应派生类的 DrawInspectors 绘制自己的控件。
-            const Node* nodeType = m_NodeLibrary != nullptr ? m_NodeLibrary->FindNodeType(SelectedEntity) : nullptr;
+            const Node* nodeType = m_NodeLibrary != nullptr ? m_NodeLibrary->FindNodeType(*scene, SelectedEntity) : nullptr;
             if (nodeType != nullptr) {
-                nodeType->DrawInspectors(*scene, Vulcanite::Entity(SelectedEntity, scene));
+                if (nodeType->DrawInspectors(*scene, Vulcanite::Entity(SelectedEntity, scene))) {
+                    scene->MarkDirty();   // 本次有控件修改了场景数据
+                }
             } else {
                 ImGui::TextUnformatted("No node type registered for this entity");
             }

@@ -1,6 +1,10 @@
 #include <cfloat>
+#include <filesystem>
+#include <string>
+#include <utility>
 
 #include <imgui.h>
+#include <imgui_internal.h>   // BeginViewportSideBar:顶部场景标签栏
 
 #include "Renderer/GraphicsContext.h"
 
@@ -9,10 +13,23 @@
 #include "EditorLayer.h"
 #include "Window/EditorWindow.h"
 
+namespace {
+	std::string GetSceneTabTitle(const Vulcanite::Scene& scene) {
+		if (!scene.GetFilePath().empty()) {
+			const std::string stem = std::filesystem::path(scene.GetFilePath()).stem().string();
+			if (!stem.empty()) {
+				return stem;
+			}
+		}
+		return scene.GetName();
+	}
+}
 
-
-EditorLayer::EditorLayer(EditorWindowList& windows, const std::string& name)
-	:Layer(name), m_Windows(&windows) {
+EditorLayer::EditorLayer(EditorWindowList& windows, Vulcanite::SceneManager& scenes,
+	MenuAction onSaveScene, SceneSaveAction onSaveSceneById, SceneCloseAction onCloseScene,
+	const std::string& name)
+	:Layer(name), m_OnSaveScene(std::move(onSaveScene)), m_OnSaveSceneById(std::move(onSaveSceneById)),
+	 m_OnCloseScene(std::move(onCloseScene)), m_Scenes(&scenes), m_Windows(&windows) {
 
 }
 
@@ -41,6 +58,10 @@ void EditorLayer::OnDetach() {
 void EditorLayer::OnImGuiRender() {
     if (ImGui::BeginMainMenuBar()) {
         if (ImGui::BeginMenu("文件")) {
+            if (ImGui::MenuItem("保存场景") && m_OnSaveScene) {
+                m_OnSaveScene();
+            }
+            ImGui::Separator();
             if (ImGui::MenuItem("退出")) { Vulcanite::Application::Get().Close(); }
             ImGui::EndMenu();
         }
@@ -61,6 +82,9 @@ void EditorLayer::OnImGuiRender() {
         }
         ImGui::EndMainMenuBar();
     }
+
+    // 顶部场景标签栏:在 DockSpace 之前画,占用视口顶部一条区域。
+    DrawSceneTabs();
 
     // 停靠标签上的小 × 是 ImGui 处理 DockNode 时画的(发生在窗口自己的 Begin 之前),
     // 所以要在整帧 UI 绘制期间把 TabCloseButtonMinWidth* 设成 FLT_MAX → 标签上的 × 永不显示;
@@ -86,4 +110,161 @@ void EditorLayer::OnImGuiRender() {
 
     style.TabCloseButtonMinWidthSelected = oldTabCloseSelected;
     style.TabCloseButtonMinWidthUnselected = oldTabCloseUnselected;
+}
+
+void EditorLayer::DrawSceneTabs() {
+	if (m_Scenes == nullptr) {
+		return;
+	}
+
+	// 与 Godot 顶部场景标签类似:主菜单下方一条横向标签栏,占满视口宽度。
+	// BeginViewportSideBar 是 ImGui 内部用于 main menu bar / status bar 的接口,
+	// 必须在 DockSpaceOverViewport 之前调用,让 dockspace 自动使用剩余工作区。
+	ImGuiViewport* viewport = ImGui::GetMainViewport();
+	const float barHeight = ImGui::GetFrameHeight() + 2.0f;
+	const ImGuiWindowFlags barFlags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings
+		| ImGuiWindowFlags_NoScrollWithMouse;
+	// BeginViewportSideBar 创建的是普通窗口,默认 WindowPadding.y 会占掉上下各 8px,
+	// 把高度只有 GetFrameHeight()+2 的标签栏裁掉一截(标签文字显示不全)。
+	// 竖向 padding 置 0,让标签栏完整占用这条 28px 高的窗口。
+	const float horizontalPadding = ImGui::GetStyle().WindowPadding.x;
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(horizontalPadding, 0.0f));
+	const bool barOpen = ImGui::BeginViewportSideBar("##SceneTabs", viewport, ImGuiDir_Up, barHeight, barFlags);
+	ImGui::PopStyleVar();
+
+	if (barOpen) {
+		Vulcanite::Scene* activeScene = m_Scenes->GetActiveScene();
+		const Vulcanite::UUID activeId = activeScene != nullptr ? activeScene->GetUUID() : Vulcanite::UUID(0);
+		const bool activeChangedExternally = (activeId != m_LastActiveSceneInTabBar);
+
+		Vulcanite::UUID sceneToActivate = Vulcanite::UUID(0);
+		Vulcanite::UUID sceneToClose = Vulcanite::UUID(0);
+		Vulcanite::UUID visibleSceneId = Vulcanite::UUID(0);   // 本帧 ImGui 实际显示为选中的标签
+
+		const auto& loadedScenes = m_Scenes->GetLoadedScenes();
+		if (loadedScenes.empty()) {
+			ImGui::TextUnformatted("没有打开的场景");
+		} else if (ImGui::BeginTabBar("##OpenedSceneTabs", ImGuiTabBarFlags_AutoSelectNewTabs | ImGuiTabBarFlags_FittingPolicyScroll)) {
+			for (const auto& scenePtr : loadedScenes) {
+				Vulcanite::Scene* scene = scenePtr.get();
+				if (scene == nullptr) {
+					continue;
+				}
+
+				const Vulcanite::UUID sceneId = scene->GetUUID();
+				const std::string label = GetSceneTabTitle(*scene) + "###scene_" + sceneId.ToString();
+
+				ImGuiTabItemFlags flags = ImGuiTabItemFlags_None;
+				if (scene->IsDirty()) {
+					flags |= ImGuiTabItemFlags_UnsavedDocument;   // ImGui 自带的未保存圆点
+				}
+				if (activeChangedExternally && sceneId == activeId) {
+					flags |= ImGuiTabItemFlags_SetSelected;        // 外部切换(双击/拖放打开)后同步选中标签
+				}
+
+				bool open = true;
+				const bool selected = ImGui::BeginTabItem(label.c_str(), &open, flags);
+				if (selected) {
+					visibleSceneId = sceneId;
+					ImGui::EndTabItem();
+				}
+				if (!open) {
+					sceneToClose = sceneId;          // × 被点击:等遍历结束后再关闭/弹确认
+				}
+			}
+			ImGui::EndTabBar();
+		}
+
+		// 标签栏本帧显示的是 activeId 对应的选中态;若本帧点击了新标签,
+		// active 在下面改变,下一帧 activeChangedExternally 会触发 SetSelected。
+		m_LastActiveSceneInTabBar = activeId;
+
+		// 外部切换(双击文件/拖放/关闭)后的下一帧,ImGui 标签栏还停留在旧选中项,
+		// SetSelected 要到再下一帧才生效。这一帧 BeginTabItem 返回的旧标签不能当成
+		// 用户点击,否则会把刚切过去的场景又切回来,形成每帧来回切换。
+		// 而正常帧里 ImGui 显示的是另一个场景标签,就说明是用户点击了它。
+		if (!activeChangedExternally && visibleSceneId != Vulcanite::UUID(0) && visibleSceneId != activeId) {
+			sceneToActivate = visibleSceneId;
+		}
+
+		// 所有会修改 m_Scenes 的操作都延迟到遍历结束之后
+		if (sceneToActivate != Vulcanite::UUID(0) && m_Scenes->GetScene(sceneToActivate) != nullptr) {
+			m_Scenes->SetActiveScene(sceneToActivate);
+			SelectedEntity = entt::null;
+		}
+
+		if (sceneToClose != Vulcanite::UUID(0)) {
+			Vulcanite::Scene* closingScene = m_Scenes->GetScene(sceneToClose);
+			if (closingScene != nullptr) {
+				if (closingScene->IsDirty()) {
+					m_PendingCloseScene = sceneToClose;
+					m_CloseSceneError.clear();
+					ImGui::OpenPopup("关闭场景##confirm_close_scene");
+				} else if (m_OnCloseScene) {
+					m_OnCloseScene(sceneToClose);
+				}
+			}
+		}
+
+		DrawCloseSceneConfirm();
+	}
+
+	ImGui::End();
+}
+
+void EditorLayer::DrawCloseSceneConfirm() {
+	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+	if (!ImGui::BeginPopupModal("关闭场景##confirm_close_scene", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+		return;
+	}
+
+	Vulcanite::Scene* scene = (m_Scenes != nullptr && m_PendingCloseScene != Vulcanite::UUID(0))
+		? m_Scenes->GetScene(m_PendingCloseScene)
+		: nullptr;
+	if (scene == nullptr) {
+		m_PendingCloseScene = Vulcanite::UUID(0);
+		m_CloseSceneError.clear();
+		ImGui::CloseCurrentPopup();
+		ImGui::EndPopup();
+		return;
+	}
+
+	const std::string title = GetSceneTabTitle(*scene);
+	ImGui::Text("场景 \"%s\" 有未保存的修改。", title.c_str());
+	ImGui::TextUnformatted("关闭之前要保存吗?");
+	if (!m_CloseSceneError.empty()) {
+		ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", m_CloseSceneError.c_str());
+	}
+	ImGui::Separator();
+
+	if (ImGui::Button("保存并关闭", ImVec2(120.0f, 0.0f))) {
+		const Vulcanite::UUID id = m_PendingCloseScene;
+		if (m_OnSaveSceneById && m_OnSaveSceneById(id)) {
+			m_PendingCloseScene = Vulcanite::UUID(0);
+			m_CloseSceneError.clear();
+			ImGui::CloseCurrentPopup();
+			if (m_OnCloseScene) {
+				m_OnCloseScene(id);
+			}
+		} else {
+			m_CloseSceneError = "保存场景失败,请检查日志";
+		}
+	}
+	ImGui::SameLine();
+	if (ImGui::Button("不保存", ImVec2(120.0f, 0.0f))) {
+		const Vulcanite::UUID id = m_PendingCloseScene;
+		m_PendingCloseScene = Vulcanite::UUID(0);
+		m_CloseSceneError.clear();
+		ImGui::CloseCurrentPopup();
+		if (m_OnCloseScene) {
+			m_OnCloseScene(id);
+		}
+	}
+	ImGui::SameLine();
+	if (ImGui::Button("取消", ImVec2(120.0f, 0.0f))) {
+		m_PendingCloseScene = Vulcanite::UUID(0);
+		m_CloseSceneError.clear();
+		ImGui::CloseCurrentPopup();
+	}
+	ImGui::EndPopup();
 }

@@ -5,7 +5,7 @@
 #include "Node/Sprite2DNode.h"
 
 Sprite2DNode::Sprite2DNode()
-	: Node(NodeType::Sprite2D,
+	: Node(Vulcanite::NodeType::Sprite2D,
 		"精灵 (Sprite / Quad)",
 		"精灵:2D 方块渲染。\n添加 SpriteRendererComponent,默认是位于原点的橙色方块。",
 		"assets/textures/icons/node_sprite.png") {
@@ -23,17 +23,17 @@ Vulcanite::Entity Sprite2DNode::AddNode(Vulcanite::Scene& scene) const {
 	transform.Scale = { 0.18f, 0.18f, 1.0f };
 	entity.AddComponent<Vulcanite::SpriteRendererComponent>(
 		glm::vec4{ 0.95f, 0.55f, 0.25f, 1.0f });
-	entity.AddComponent<NodeComponent>(NodeType::Sprite2D);
+	entity.AddComponent<Vulcanite::NodeComponent>(Vulcanite::NodeType::Sprite2D);
 	return entity;
 }
 
-void Sprite2DNode::DrawInspectors(Vulcanite::Scene& scene, Vulcanite::Entity entity) const {
+bool Sprite2DNode::DrawInspectors(Vulcanite::Scene& scene, Vulcanite::Entity entity) const {
 	if (!entity.IsValid()) {
-		return;
+		return false;
 	}
 
 	// 公共属性:Name / UUID / Transform
-	Node::DrawInspectors(scene, entity);
+	bool changed = Node::DrawInspectors(scene, entity);
 
 	// SpriteRendererComponent 可能被单独移除 —— 存在才绘制 Sprite 控件
 	auto& registry = scene.GetRegistry();
@@ -41,9 +41,10 @@ void Sprite2DNode::DrawInspectors(Vulcanite::Scene& scene, Vulcanite::Entity ent
 	if (registry.all_of<Vulcanite::SpriteRendererComponent>(handle)) {
 		auto& sprite = registry.get<Vulcanite::SpriteRendererComponent>(handle);
 		ImGui::SeparatorText("Sprite Renderer");
-		ImGui::ColorEdit4("Color", &sprite.Color.x);
-		ImGui::Checkbox("Visible", &sprite.Visible);
-		ImGui::InputInt("Sorting Layer", &sprite.SortingLayer);
-		ImGui::InputInt("Order In Layer", &sprite.OrderInLayer);
+		changed |= ImGui::ColorEdit4("Color", &sprite.Color.x);
+		changed |= ImGui::Checkbox("Visible", &sprite.Visible);
+		changed |= ImGui::InputInt("Sorting Layer", &sprite.SortingLayer);
+		changed |= ImGui::InputInt("Order In Layer", &sprite.OrderInLayer);
 	}
+	return changed;
 }

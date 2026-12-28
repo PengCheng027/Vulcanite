@@ -12,6 +12,19 @@
 #include "Core/UUID.h"
 
 namespace Vulcanite {
+	// 节点的持久化类型(场景实例数据的一部分,实体通过 NodeComponent 携带)。
+	enum class NodeType {
+		None = 0,
+		Empty = 1,
+		Camera2D = 2,
+		Sprite2D = 3
+	};
+
+	// 实体的节点类型:NodeLibrary 用它查回对应的 Node 原型(Inspector / 图标 / 删除都走它)。
+	struct NodeComponent {
+		NodeType Type = NodeType::None;
+	};
+
 	struct IDComponent {
 		UUID ID{};
 		IDComponent(const IDComponent&) = default;

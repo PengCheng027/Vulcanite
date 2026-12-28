@@ -10,7 +10,7 @@
 
 #include "Node/Node.h"
 
-Node::Node(NodeType nodeType, const std::string& name, const std::string& description, const std::string& iconPath)
+Node::Node(Vulcanite::NodeType nodeType, const std::string& name, const std::string& description, const std::string& iconPath)
 	: m_Type(nodeType), m_Name(name), m_Description(description), m_IconTexturePath(iconPath) {
 	if (!m_IconTexturePath.empty()) {
 		m_IconTexture = Vulcanite::Texture2D::Create(m_IconTexturePath);
@@ -30,7 +30,7 @@ Node::~Node() {
 
 }
 
-NodeType Node::GetType() const {
+Vulcanite::NodeType Node::GetType() const {
 	return m_Type;
 }
 
@@ -77,11 +77,12 @@ void Node::DeleteNode(Vulcanite::Scene& scene, Vulcanite::Entity entity) const {
 	}
 }
 
-void Node::DrawInspectors(Vulcanite::Scene& scene, Vulcanite::Entity entity) const {
+bool Node::DrawInspectors(Vulcanite::Scene& scene, Vulcanite::Entity entity) const {
 	if (!entity.IsValid()) {
-		return;
+		return false;
 	}
 
+	bool changed = false;
 	auto& registry = scene.GetRegistry();
 	const entt::entity handle = entity.GetHandle();
 
@@ -99,7 +100,9 @@ void Node::DrawInspectors(Vulcanite::Scene& scene, Vulcanite::Entity entity) con
 
 	if (registry.all_of<Vulcanite::TransformComponent>(handle)) {
 		auto& transform = registry.get<Vulcanite::TransformComponent>(handle);
-		ImGui::DragFloat3("Translation", &transform.Translation.x, 0.01f);
-		ImGui::DragFloat3("Scale", &transform.Scale.x, 0.01f);
+		changed |= ImGui::DragFloat3("Translation", &transform.Translation.x, 0.01f);
+		changed |= ImGui::DragFloat3("Scale", &transform.Scale.x, 0.01f);
 	}
+
+	return changed;
 }

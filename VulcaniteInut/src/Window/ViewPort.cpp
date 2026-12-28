@@ -1,3 +1,5 @@
+#include <utility>
+
 #include <imgui.h>
 
 #include "Application.h"
@@ -5,10 +7,12 @@
 #include "Renderer/GraphicsContext.h"
 #include "Renderer/Picking.h"
 #include "Scene/SceneManager.h"
+#include "Window/EditorDragDrop.h"
 #include "Window/ViewPort.h"
 
-ViewPortWindow::ViewPortWindow(Vulcanite::SceneManager& scenes, const std::string& name, uint32_t width, uint32_t height)
-	: EditorWindow(name, width, height), m_Scenes(&scenes) {
+ViewPortWindow::ViewPortWindow(Vulcanite::SceneManager& scenes, SceneFileDropCallback onSceneFileDropped,
+	const std::string& name, uint32_t width, uint32_t height)
+	: EditorWindow(name, width, height), m_Scenes(&scenes), m_OnSceneFileDropped(std::move(onSceneFileDropped)) {
 }
 
 ViewPortWindow::~ViewPortWindow() {
@@ -76,6 +80,22 @@ void ViewPortWindow::DrawWindowList() {
                             SelectedEntity = picked;
                         }
                     }
+                }
+
+                // ===== 场景文件拖放:把 FileManager 里的 .vucs 拖到 ViewPort 图像上 =====
+                // ImGui::AcceptDragDropPayload 默认只在鼠标释放(delivery)时返回 payload,
+                // 所以正是在"拖拽到 Viewport 后松开鼠标"这一刻触发反序列化。
+                // 拖放目标就是上面的 ImGui::Image item 的矩形区域。
+                if (ImGui::BeginDragDropTarget()) {
+                    if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(EditorDragDrop::kSceneFilePayload)) {
+                        if (payload->Data != nullptr && payload->DataSize > 0) {
+                            const std::string droppedPath(static_cast<const char*>(payload->Data));
+                            if (m_OnSceneFileDropped) {
+                                m_OnSceneFileDropped(droppedPath);
+                            }
+                        }
+                    }
+                    ImGui::EndDragDropTarget();
                 }
             }
         }
