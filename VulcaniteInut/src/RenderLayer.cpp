@@ -21,6 +21,26 @@ RenderLayer::~RenderLayer() {
 
 }
 
+Vulcanite::Ref<Vulcanite::Material> RenderLayer::GetTextureMaterial(const std::string& texturePath) {
+	using namespace Vulcanite;
+	auto existing = m_TextureMaterials.find(texturePath);
+	if (existing != m_TextureMaterials.end()) {
+		return existing->second;
+	}
+
+	Ref<Material> material = nullptr;
+	if (m_TexturePipeline != nullptr) {
+		Ref<Texture2D> texture = Texture2D::Create(texturePath);
+		if (texture != nullptr && texture->IsLoaded()) {
+			material = Material::Create("SpriteTexture: " + texturePath);
+			material->SetTexture(0, texture);
+		}
+	}
+	// 加载失败也写入缓存(nullptr):避免文件不存在时每帧重复解码、刷错误日志。
+	m_TextureMaterials.emplace(texturePath, material);
+	return material;
+}
+
 void RenderLayer::OnAttach() {
 	using namespace Vulcanite;
 
@@ -55,9 +75,30 @@ void RenderLayer::OnAttach() {
 	selectionSpec.Blend = BlendMode::Alpha;   // src*a + dst*(1-a)
 
 	m_SelectionPipeline = Pipeline::CreatePipeline(selectionSpec);
+
+	// ===== 精灵纹理管线:默认四边形布局 + set 1 纹理采样 =====
+	// 开启 Alpha 混合,PNG 的透明区域才能和后面的网格/场景正确合成。
+	PipelineSpe textureSpec;
+	textureSpec.VertexShaderPath   = "assets/spir_v/shader_texture.vert.spv";
+	textureSpec.FragmentShaderPath = "assets/spir_v/shader_texture.frag.spv";
+	textureSpec.Layout = BufferLayout{
+		VertexAttribute(ShaderDataType::Float2, "m_Pos"),
+		VertexAttribute(ShaderDataType::Float3, "m_Color"),
+		VertexAttribute(ShaderDataType::Float2, "m_UV"),
+	};
+	textureSpec.Bindings = PipelineSpe::TexturedBindings();
+	textureSpec.Blend = BlendMode::Alpha;
+	textureSpec.SampleCount = 1;
+	m_TexturePipeline = Pipeline::CreatePipeline(textureSpec);
 }
 
 void RenderLayer::OnDetach() {
+	// 纹理材质持有描述符集:释放前等 GPU 完成上一帧,避免 vkFreeDescriptorSets 校验警告。
+	if (Vulcanite::GraphicsContext* context = Vulcanite::Application::Get().GetWindow().GetGraphicsContext()) {
+		context->WaitIdle();
+	}
+	m_TextureMaterials.clear();
+	m_TexturePipeline = nullptr;
 	m_SelectionPipeline = nullptr;
 	m_GridPipeline = nullptr;
 }
@@ -72,6 +113,7 @@ void RenderLayer::OnUpdate(Vulcanite::Timestep ts) {
 	const float halfH = ViewPortHeight / (2.0f * zoom);
 
 	Renderer2D::BeginSence(m_CameraController.GetCamera().GetViewProjectionMatrix());
+	const Ref<Pipeline> defaultQuadPipeline = Renderer2D::GetQuadPipeline();
 
 	// ===== 网格背景:1 个铺满可见区域的四边形,片元着色器按世界坐标画网格 =====
 	// 网格间距在 shader 里根据屏幕导数自适应(缩放时密度保持适中),CPU 侧无需生成线条几何。
@@ -92,19 +134,40 @@ void RenderLayer::OnUpdate(Vulcanite::Timestep ts) {
 	// (与 GPU 拾取构建 PickBatch 共用同一份顺序:可见 + 按 SortingLayer/OrderInLayer 从底到顶)
 	Scene* scene = m_Scenes->GetActiveScene();
 	if (scene != nullptr) {
+		auto& registry = scene->GetRegistry();
 		for (entt::entity handle : scene->BuildRenderQueue()) {
 			Entity entity(handle, scene);
 			auto& transform = entity.GetComponent<TransformComponent>();
 			auto& sprite = entity.GetComponent<SpriteRendererComponent>();
 
-			Renderer2D::DrawQuad(transform.GetTransform(), sprite.GetColor());
+			// 有有效纹理时走纹理管线(纹理按原色显示);否则回退到 SpriteRenderer 的纯色方块。
+			const auto* texture = registry.try_get<Texture2DComponent>(handle);
+			Ref<Material> textureMaterial = nullptr;
+			if (m_TexturePipeline != nullptr && texture != nullptr && !texture->TextureFilePath.empty()) {
+				textureMaterial = GetTextureMaterial(texture->TextureFilePath);
+			}
+
+			if (textureMaterial != nullptr && texture != nullptr) {
+				Renderer2D::SetQuadPipeline(m_TexturePipeline);
+				Renderer2D::SetQuadMaterial(textureMaterial);
+				Renderer2D::DrawQuadTexture({ 0.0f, 0.0f, 0.0f }, transform.GetTransform(),
+					texture->UVMin, texture->UVMax);
+			} else {
+				// 切回默认纯色管线前先把材质清掉,否则命令会带着材质进入没有 set 1 的管线。
+				Renderer2D::SetQuadMaterial(nullptr);
+				Renderer2D::SetQuadPipeline(defaultQuadPipeline);
+				Renderer2D::DrawQuad(transform.GetTransform(), sprite.GetColor());
+			}
 		}
+
+		// 后面还有选中高亮、相机线框和可能切换的网格管线,统一恢复到无材质默认四边形状态。
+		Renderer2D::SetQuadMaterial(nullptr);
+		Renderer2D::SetQuadPipeline(defaultQuadPipeline);
 
 		// ===== 选中高亮:用和选中实体完全相同的 Transform 再画一个浅蓝色 Quad 覆盖它 =====
 		// 位置/旋转/缩放都来自同一个 TransformComponent::GetTransform() → 大小完全一致。
 		// 画在所有场景实体之后,所以在最上层(后面有中键平移对焦框时仍会叠在它上面)。
 		if (SelectedEntity != entt::null && scene->GetRegistry().valid(SelectedEntity)) {
-			auto& registry = scene->GetRegistry();
 			if (registry.all_of<TransformComponent, SpriteRendererComponent>(SelectedEntity)) {
 				const auto& selTransform = registry.get<TransformComponent>(SelectedEntity);
 				const auto& selSprite = registry.get<SpriteRendererComponent>(SelectedEntity);

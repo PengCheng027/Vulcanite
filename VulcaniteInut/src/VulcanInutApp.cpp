@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <system_error>
+#include <unordered_map>
 
 #include "Core/VulLog.h"
 
@@ -22,6 +23,7 @@
 #include "Scene/Entity.h"
 #include "Scene/SceneManager.h"
 #include "Scene/SceneSerializer.h"
+#include "SceneHistory.h"
 #include "Core/EntryPoint.h"
 
 namespace {
@@ -114,6 +116,9 @@ public:
 			created.SetFilePath(kDefaultScenePath);
 			//PopulateDemoScene(created);
 		}
+		if (Vulcanite::Scene* startupScene = m_SceneManager.GetActiveScene()) {
+			ResetSceneHistory(*startupScene);
+		}
 
 		// ===== 集中管理所有编辑器窗口:所有权在这里,EditorLayer 只按顺序调用 DrawWindowList() =====
 		// 顺序 = 每帧绘制顺序;每个窗口自己负责 ImGui::Begin/End 与内容。
@@ -137,26 +142,172 @@ public:
 			[this](const std::string& path, std::string& error) { return DeleteProjectScene(path, error); }));
 		m_Windows.push_back(std::move(createNodeWindow));
 
-		// 文件菜单只保留「保存场景」;场景标签栏负责切换/关闭打开的多个场景
+		// 文件菜单只保留「保存场景」;场景标签栏负责切换/关闭打开的多个场景;
+		// 撤销/重做历史由 App 按场景 UUID 分别持有。
 		PushLayer(new EditorLayer(m_Windows, m_SceneManager,
 			[this]() { SaveActiveScene(); },
 			[this](Vulcanite::UUID id) { return SaveSceneByUuid(id); },
-			[this](Vulcanite::UUID id) { CloseSceneByUuid(id); }));
+			[this](Vulcanite::UUID id) { CloseSceneByUuid(id); },
+			EditorHistoryActions{
+				[this]() { return UndoActiveScene(); },
+				[this]() { return RedoActiveScene(); },
+				[this]() { return CanUndoActiveScene(); },
+				[this]() { return CanRedoActiveScene(); },
+				[this](bool uiBusy) { TickSceneHistories(uiBusy); },
+			}));
 		// RenderLayer 只持 Manager 指针,每帧用 GetActiveScene() 取当前场景(以后切换场景自动生效)
 		PushLayer(new RenderLayer(m_SceneManager));
 	}
 
 private:
+	// ===== 每场景独立的撤销/重做历史 =====
+	SceneHistory& EnsureSceneHistory(Vulcanite::Scene& scene) {
+		const std::string key = scene.GetUUID().ToString();
+		SceneHistory& history = m_SceneHistories[key];
+		if (!history.IsInitialized()) {
+			Vulcanite::SceneSerializer serializer(scene);
+			history.Reset(serializer.SerializeToString(), scene.GetEditRevision());
+		}
+		return history;
+	}
+
+	void ResetSceneHistory(Vulcanite::Scene& scene) {
+		Vulcanite::SceneSerializer serializer(scene);
+		SceneHistory& history = m_SceneHistories[scene.GetUUID().ToString()];
+		history.Reset(serializer.SerializeToString(), scene.GetEditRevision());
+	}
+
+	void EraseSceneHistory(Vulcanite::UUID sceneId) {
+		m_SceneHistories.erase(sceneId.ToString());
+	}
+
+	void SyncSceneDirty(Vulcanite::Scene& scene, const SceneHistory& history) {
+		// 只改脏标记,不递增编辑版本号(内容本身没有变化)。
+		scene.SetDirtyFlag(history.IsDirty());
+	}
+
+	// 把场景当前内容提交为一个历史快照;内容未变(或版本号已观察过)时不做任何事。
+	bool CommitSceneHistory(Vulcanite::Scene& scene, SceneHistory& history) {
+		const uint64_t revision = scene.GetEditRevision();
+		if (history.GetObservedRevision() == revision) {
+			return false;
+		}
+		const std::string snapshot = Vulcanite::SceneSerializer(scene).SerializeToString();
+		const bool committed = history.Commit(snapshot, revision);
+		SyncSceneDirty(scene, history);
+		return committed;
+	}
+
+	// 每帧 UI 绘制结束后由 EditorLayer 调用。
+	void TickSceneHistories(bool uiBusy) {
+		if (uiBusy) {
+			return;   // 拖动/输入中:等交互结束,把整个过程合并为一步撤销
+		}
+		// 检查所有已打开场景,而不只是 active:
+		// 刚切换标签时,旧场景可能还有一次刚结束、尚未入库的修改。
+		for (const auto& scenePtr : m_SceneManager.GetLoadedScenes()) {
+			Vulcanite::Scene* scene = scenePtr.get();
+			if (scene == nullptr) {
+				continue;
+			}
+			SceneHistory& history = EnsureSceneHistory(*scene);
+			CommitSceneHistory(*scene, history);
+		}
+	}
+
+	bool CanUndoActiveScene() {
+		Vulcanite::Scene* scene = m_SceneManager.GetActiveScene();
+		return scene != nullptr && EnsureSceneHistory(*scene).CanUndo();
+	}
+
+	bool CanRedoActiveScene() {
+		Vulcanite::Scene* scene = m_SceneManager.GetActiveScene();
+		return scene != nullptr && EnsureSceneHistory(*scene).CanRedo();
+	}
+
+	bool UndoActiveScene() {
+		return StepActiveSceneHistory(true);
+	}
+
+	bool RedoActiveScene() {
+		return StepActiveSceneHistory(false);
+	}
+
+	bool StepActiveSceneHistory(bool undo) {
+		Vulcanite::Scene* scene = m_SceneManager.GetActiveScene();
+		if (scene == nullptr) {
+			return false;
+		}
+		SceneHistory& history = EnsureSceneHistory(*scene);
+
+		// 还有未入库的新编辑时先提交,否则一次撤销会跳过刚刚完成的修改。
+		CommitSceneHistory(*scene, history);
+
+		const std::string* snapshot = undo ? history.GetUndoSnapshot() : history.GetRedoSnapshot();
+		if (snapshot == nullptr) {
+			return false;
+		}
+		const std::string target = *snapshot;
+
+		// 快照恢复会重建实体 handle:先按 UUID 记住当前选中实体,恢复后再找回。
+		bool hadSelection = false;
+		Vulcanite::UUID selectedId(0);
+		{
+			auto& registry = scene->GetRegistry();
+			if (SelectedEntity != entt::null && registry.valid(SelectedEntity)
+				&& registry.all_of<Vulcanite::IDComponent>(SelectedEntity)) {
+				selectedId = registry.get<Vulcanite::IDComponent>(SelectedEntity).ID;
+				hadSelection = true;
+			}
+		}
+
+		Vulcanite::SceneSerializer serializer(*scene);
+		if (!serializer.DeserializeFromString(target)) {
+			VULCANITE_CORE_ERROR("Undo/Redo restore failed for scene: {0}", scene->GetName());
+			return false;
+		}
+
+		SelectedEntity = entt::null;
+		if (hadSelection) {
+			auto& registry = scene->GetRegistry();
+			auto view = registry.view<Vulcanite::IDComponent>();
+			for (entt::entity entity : view) {
+				if (view.get<Vulcanite::IDComponent>(entity).ID == selectedId) {
+					SelectedEntity = entity;
+					break;
+				}
+			}
+		}
+
+		if (undo) {
+			history.StepBack();
+		} else {
+			history.StepForward();
+		}
+		history.ObserveRevision(scene->GetEditRevision());
+		SyncSceneDirty(*scene, history);
+		return true;
+	}
+
 	bool SaveSceneByUuid(Vulcanite::UUID sceneId) {
 		Vulcanite::Scene* scene = m_SceneManager.GetScene(sceneId);
 		if (scene == nullptr) {
 			return false;
 		}
+		SceneHistory& history = EnsureSceneHistory(*scene);
+		// 保存前先把当前内容入库(即使正在拖动):磁盘文件要对应一个可撤销的历史状态。
+		CommitSceneHistory(*scene, history);
 		if (scene->GetFilePath().empty()) {
 			scene->SetFilePath(kDefaultScenePath);
 		}
 		// SaveScene 会创建缺少的父目录(assets/scenes),成功后把路径记录到 Scene 并 MarkSaved
-		return m_SceneManager.SaveScene(*scene);
+		if (!m_SceneManager.SaveScene(*scene)) {
+			return false;
+		}
+		// 保存不清空撤销栈,只把当前状态设为新的"未修改"基线。
+		history.MarkSaved();
+		SyncSceneDirty(*scene, history);
+		return true;
 	}
 
 	void SaveActiveScene() {
@@ -193,6 +344,7 @@ private:
 			VULCANITE_CORE_ERROR("Loading scene failed: {0}", path);
 			return false;
 		}
+		ResetSceneHistory(*loaded);   // 新打开的场景从干净状态开始,不记录加载操作本身
 		SelectedEntity = entt::null;   // 旧实体/旧场景的选中项不再有效
 		return true;
 	}
@@ -216,6 +368,7 @@ private:
 		}
 
 		m_SceneManager.CloseScene(sceneId);
+		EraseSceneHistory(sceneId);
 
 		if (wasActive) {
 			SelectedEntity = entt::null;
@@ -224,6 +377,7 @@ private:
 			} else {
 				Vulcanite::Scene& fresh = m_SceneManager.CreateScene("Default");
 				fresh.SetFilePath(kDefaultScenePath);
+				ResetSceneHistory(fresh);
 			}
 		}
 	}
@@ -291,6 +445,7 @@ private:
 	}
 
 	Vulcanite::SceneManager m_SceneManager;
+	std::unordered_map<std::string, SceneHistory> m_SceneHistories;   // key = Scene UUID 字符串,每场景独立
 	NodeLibrary m_NodeLibrary;    // 节点类型登记表(每种类型一个 Node 原型;图标纹理随原型加载)
 	EditorWindowList m_Windows;   // App 集中拥有:ViewPort / Hierarchy / Inspector ...
 };

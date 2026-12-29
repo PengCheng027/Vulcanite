@@ -387,6 +387,14 @@ void FileManagerWindow::DrawFileNode(const FileNode& node) {
 				ImGui::Text("加载场景: %s", node.Name.c_str());
 				ImGui::EndDragDropSource();
 			}
+		} else if (node.IconKind == FileIconKind::Image) {
+			// 图片资源可拖到 Sprite2DNode 的 Texture 2D 区域设置纹理。
+			if (ImGui::BeginDragDropSource()) {
+				ImGui::SetDragDropPayload(EditorDragDrop::kImageFilePayload,
+					node.Path.c_str(), node.Path.size() + 1);
+				ImGui::Text("设置精灵纹理: %s", node.Name.c_str());
+				ImGui::EndDragDropSource();
+			}
 		}
 	}
 

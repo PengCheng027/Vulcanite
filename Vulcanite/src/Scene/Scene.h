@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -32,8 +33,12 @@ namespace Vulcanite {
 		// ===== 编辑器 dirty 状态(运行时,不写入 .vucs)=====
 		// 创建/删除实体、修改 Scene 名以及 Inspector 编辑会标脏;保存成功或反序列化完成会清脏。
 		bool IsDirty() const { return m_Dirty; }
-		void MarkDirty() { m_Dirty = true; }
+		// 每次真实内容修改调用 MarkDirty:同时递增编辑版本号,撤销历史据此判断是否需要取快照。
+		void MarkDirty() { ++m_EditRevision; m_Dirty = true; }
 		void MarkSaved() { m_Dirty = false; }
+		// 只同步脏标记(例如撤销/重做后按历史基线修正),不代表内容变化,不递增编辑版本号。
+		void SetDirtyFlag(bool dirty) { m_Dirty = dirty; }
+		uint64_t GetEditRevision() const { return m_EditRevision; }
 
 		// 渲染队列:所有可见 Sprite,按 (SortingLayer, OrderInLayer) 从小到大 = 从底到顶。
 		// RenderLayer 画场景、GPU 拾取构建 PickBatch 共用这同一份顺序,保证"看到什么就点到什么"。
@@ -56,5 +61,6 @@ namespace Vulcanite {
 		std::string m_FilePath;
 		UUID m_UUID;
 		bool m_Dirty = false;
+		uint64_t m_EditRevision = 0;
 	};
 }

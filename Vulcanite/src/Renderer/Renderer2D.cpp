@@ -193,7 +193,9 @@ namespace Vulcanite {
 	}
 
 	void Renderer2D::SetQuadMaterial(const Ref<Material>& material) {
-		if (material == nullptr || material == s_Data.QuadBatch.Material) {
+		// nullptr 是合法的"清除材质":切回纯色 / 网格 / 选中高亮管线前必须清掉纹理材质,
+		// 否则绘制命令会把材质带到没有 set 1 的管线,执行阶段材质会被忽略并刷警告。
+		if (material == s_Data.QuadBatch.Material) {
 			return;
 		}
 

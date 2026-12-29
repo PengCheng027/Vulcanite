@@ -24,6 +24,15 @@ inline bool ViewPortHovered = false;
 // 当前选中的实体(GPU 拾取 / Hierarchy 点击写入,Inspector 读取;RenderLayer 用它画选中覆盖)
 inline entt::entity SelectedEntity = entt::null;
 
+// 撤销/重做由 VulcanInutApp 注入(每个场景独立历史);EditorLayer 只负责菜单、快捷键和帧末提交检测。
+struct EditorHistoryActions {
+	std::function<bool()> Undo;
+	std::function<bool()> Redo;
+	std::function<bool()> CanUndo;
+	std::function<bool()> CanRedo;
+	std::function<void(bool uiBusy)> Tick;
+};
+
 class EditorLayer :public Vulcanite::Layer {
 public:
 	// 场景保存/关闭由 VulcanInutApp 注入(它持有 SceneManager / 默认路径);
@@ -34,6 +43,7 @@ public:
 
 	explicit EditorLayer(EditorWindowList& windows, Vulcanite::SceneManager& scenes,
 		MenuAction onSaveScene = {}, SceneSaveAction onSaveSceneById = {}, SceneCloseAction onCloseScene = {},
+		EditorHistoryActions historyActions = {},
 		const std::string& name = "EditorLayer");
 	~EditorLayer();
 	void OnAttach() override;
@@ -48,6 +58,7 @@ private:
 	MenuAction m_OnSaveScene;
 	SceneSaveAction m_OnSaveSceneById;
 	SceneCloseAction m_OnCloseScene;
+	EditorHistoryActions m_History;
 	Vulcanite::SceneManager* m_Scenes = nullptr;
 
 	Vulcanite::UUID m_PendingCloseScene = Vulcanite::UUID(0);   // 待确认关闭的 dirty 场景

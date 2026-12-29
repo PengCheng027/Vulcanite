@@ -27,9 +27,11 @@ namespace {
 
 EditorLayer::EditorLayer(EditorWindowList& windows, Vulcanite::SceneManager& scenes,
 	MenuAction onSaveScene, SceneSaveAction onSaveSceneById, SceneCloseAction onCloseScene,
+	EditorHistoryActions historyActions,
 	const std::string& name)
 	:Layer(name), m_OnSaveScene(std::move(onSaveScene)), m_OnSaveSceneById(std::move(onSaveSceneById)),
-	 m_OnCloseScene(std::move(onCloseScene)), m_Scenes(&scenes), m_Windows(&windows) {
+	 m_OnCloseScene(std::move(onCloseScene)), m_History(std::move(historyActions)),
+	 m_Scenes(&scenes), m_Windows(&windows) {
 
 }
 
@@ -58,11 +60,23 @@ void EditorLayer::OnDetach() {
 void EditorLayer::OnImGuiRender() {
     if (ImGui::BeginMainMenuBar()) {
         if (ImGui::BeginMenu("文件")) {
-            if (ImGui::MenuItem("保存场景") && m_OnSaveScene) {
+            if (ImGui::MenuItem("保存场景", "Ctrl+S") && m_OnSaveScene) {
                 m_OnSaveScene();
             }
             ImGui::Separator();
             if (ImGui::MenuItem("退出")) { Vulcanite::Application::Get().Close(); }
+            ImGui::EndMenu();
+        }
+
+        if (ImGui::BeginMenu("编辑")) {
+            const bool canUndo = m_History.CanUndo && m_History.CanUndo();
+            if (ImGui::MenuItem("撤销", "Ctrl+Z", false, canUndo) && m_History.Undo) {
+                m_History.Undo();
+            }
+            const bool canRedo = m_History.CanRedo && m_History.CanRedo();
+            if (ImGui::MenuItem("重做", "Ctrl+Y", false, canRedo) && m_History.Redo) {
+                m_History.Redo();
+            }
             ImGui::EndMenu();
         }
 
@@ -81,6 +95,29 @@ void EditorLayer::OnImGuiRender() {
             ImGui::EndMenu();
         }
         ImGui::EndMainMenuBar();
+    }
+
+    // 快捷键:输入框正在编辑或任意弹窗打开时,保存/撤销/重做都跳过,
+    // 避免在「新建场景」命名、关闭确认等操作中误触发。
+    const ImGuiIO& io = ImGui::GetIO();
+    const bool anyPopupOpen = ImGui::IsPopupOpen("",
+        ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+    const bool textOrPopupBlocked = io.WantTextInput || anyPopupOpen;
+    if (m_OnSaveScene && !textOrPopupBlocked
+        && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S)) {
+        m_OnSaveScene();
+    }
+
+    // Ctrl+Z 撤销,Ctrl+Y / Ctrl+Shift+Z 重做。
+    // 正在拖动控件时先不响应,等鼠标松开、当前操作进入历史后再撤销/重做。
+    if (!textOrPopupBlocked && !ImGui::IsAnyItemActive()) {
+        if (m_History.Undo && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Z)) {
+            m_History.Undo();
+        } else if (m_History.Redo
+            && (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Y)
+                || ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z))) {
+            m_History.Redo();
+        }
     }
 
     // 顶部场景标签栏:在 DockSpace 之前画,占用视口顶部一条区域。
@@ -110,6 +147,12 @@ void EditorLayer::OnImGuiRender() {
 
     style.TabCloseButtonMinWidthSelected = oldTabCloseSelected;
     style.TabCloseButtonMinWidthUnselected = oldTabCloseUnselected;
+
+    // 所有窗口绘制完成后,检测场景内容是否出现了尚未入历史的新版本。
+    // 拖动/输入期间 uiBusy 为 true,由 App 延迟到交互结束后合并成一步快照。
+    if (m_History.Tick) {
+        m_History.Tick(ImGui::IsAnyItemActive());
+    }
 }
 
 void EditorLayer::DrawSceneTabs() {

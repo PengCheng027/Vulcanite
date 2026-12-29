@@ -89,11 +89,27 @@ namespace Vulcanite {
 		bool Primary = true;              // 是否场景的主相机
 	};
 
+	struct Texture2DComponent {
+		std::string TextureFilePath;
+
+		// 纹理坐标区域(归一化 0..1):(0,0) 为图片左上角,(1,1) 为右下角。
+		// 用于图集/多帧贴图:只采样 [UVMin, UVMax] 范围内的子区域。
+		glm::vec2 UVMin = { 0.0f, 0.0f };
+		glm::vec2 UVMax = { 1.0f, 1.0f };
+
+		glm::vec2 lefUpCoord = { -1.0f,1.0f }, lefDownCoord = { -1.0f,-1.0f };
+		glm::vec2 rightUpCoord = { 1.0f,1.0f }, rightDownCoord = { 1.0f,-1.0f };
+
+		Texture2DComponent() = default;
+		Texture2DComponent(const std::string& textureFilePath) :TextureFilePath(textureFilePath) {}
+		Texture2DComponent(const Texture2DComponent&) = default;
+	};
+
 	template<typename... Component>
 	struct ComponentGroup {
 
 	};
 
 	using AllComponents =
-		ComponentGroup<TransformComponent, SpriteRendererComponent, CameraComponent>;
+		ComponentGroup<TransformComponent, SpriteRendererComponent, CameraComponent, Texture2DComponent>;
 }

@@ -22,14 +22,14 @@ namespace Vulcanite {
 		m_Registry.emplace<IDComponent>(en, UUID{});
 		m_Registry.emplace<TagComponent>(en, name);
 		m_Registry.emplace<TransformComponent>(en);
-		m_Dirty = true;   // 新建实体属于场景修改(反序列化结束时会 MarkSaved)
+		MarkDirty();   // 新建实体属于场景修改(反序列化结束时会 MarkSaved)
 		return Entity(en, this);
 	}
 
 	void Scene::DestroyEntity(Entity entity) {
 		if (entity.IsValid()) {
 			m_Registry.destroy(entity.GetHandle());
-			m_Dirty = true;
+			MarkDirty();
 		}
 	}
 
@@ -48,7 +48,7 @@ namespace Vulcanite {
 	void Scene::SetName(const std::string& name) {
 		if (m_Name != name) {
 			m_Name = name;
-			m_Dirty = true;
+			MarkDirty();
 		}
 	}
 

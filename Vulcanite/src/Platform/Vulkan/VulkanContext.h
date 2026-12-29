@@ -77,6 +77,12 @@ namespace Vulcanite {
 		// ===== 离屏渲染(ViewPort 场景纹理)=====
 		// 实现 GraphicsContext 的平台无关接口;Vulkan 细节(VkImage / RenderPass /
 		// ImGui 描述符集)全部封装在本类内部,上层(EditorLayer)不接触 Vulkan 类型。
+		void WaitIdle() override {
+			if (*m_Device) {
+				m_Device.waitIdle();
+			}
+		}
+
 		void SetOffscreenEnabled(bool enabled) override { m_OffscreenEnabled = enabled; }
 		bool IsOffscreenEnabled() const { return m_OffscreenEnabled; }
 

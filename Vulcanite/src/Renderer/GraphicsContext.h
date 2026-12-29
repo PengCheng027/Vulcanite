@@ -37,6 +37,9 @@ namespace Vulcanite {
 		// 上层只把它当作一个不透明的 64 位 id 传递。
 		virtual uint64_t GetViewportTextureId() const = 0;
 
+		// 等待 GPU 完成已提交的工作。释放可能仍被 GPU 使用的资源(纹理/材质描述符等)前调用。
+		virtual void WaitIdle() = 0;
+
 		// 把一张已经由 Texture2D::Create(path) 创建好的纹理注册给 ImGui,
 		// 返回可直接作为 ImTextureID 使用的 64 位值(0 = 失败)。
 		// 这里不重新加载/上传图像:图像与视图由 Texture2D 持有,GraphicsContext 只负责
