@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <system_error>
 
+#include "Core/PathUtils.h"
 #include "Core/VulLog.h"
 #include "Scene/SceneManager.h"
 #include "Scene/SceneSerializer.h"
@@ -45,7 +46,7 @@ namespace Vulcanite {
 
 		// 还没有存档是首次运行的正常情况:只警告并返回 nullptr,不进入 Deserialize 刷 ERROR。
 		std::error_code existsError;
-		if (!std::filesystem::exists(path, existsError) || existsError) {
+		if (!std::filesystem::exists(Vulcanite::PathFromUtf8(path), existsError) || existsError) {
 			VULCANITE_CORE_WARN("SceneManager::LoadScene: scene file does not exist: {0}", path);
 			return nullptr;
 		}
@@ -75,7 +76,7 @@ namespace Vulcanite {
 		}
 
 		// 首次保存到 assets/scenes/... 时目录可能还不存在
-		const std::filesystem::path fsPath(targetPath);
+		const std::filesystem::path fsPath = Vulcanite::PathFromUtf8(targetPath);
 		if (fsPath.has_parent_path()) {
 			std::error_code ec;
 			std::filesystem::create_directories(fsPath.parent_path(), ec);

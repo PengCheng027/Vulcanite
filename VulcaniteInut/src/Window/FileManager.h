@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "Renderer/Texture.h"
@@ -34,6 +35,16 @@ public:
 
 	void DrawWindowList() override;
 
+	// ===== 会话持久化(EditorSession)=====
+	// 已展开文件夹的原始路径列表;VulcanInutApp 退出/自动保存时读取。
+	std::vector<std::string> GetExpandedFolders() const;
+	// 恢复上次展开的文件夹(不存在的目录自动忽略);需在 RefreshFileTree 之后调用。
+	void RestoreExpandedFolders(const std::vector<std::string>& folderPaths);
+	// 当前选中的文件/文件夹路径(空 = 未选中)。
+	const std::string& GetSelectedPath() const { return m_SelectedPath; }
+	// 按路径恢复选中项:在缓存树中查找实际节点,找不到则清空选中。
+	void RestoreSelectedPath(const std::string& path);
+
 private:
 	struct FileNode {
 		std::string Name;                                   // UTF-8 显示名
@@ -50,6 +61,11 @@ private:
 	std::string m_ErrorMessage;
 	std::string m_StatusMessage;
 	bool m_StatusIsError = false;
+
+	// FileManager 的目录展开状态不依赖 ImGui 内部状态存储,而是显式记录:
+	// key = 规范化路径(用于匹配), value = 实际节点路径(用于保存与展示)。
+	// 这样折叠/展开、刷新、重启后都能准确还原上次打开的文件夹。
+	std::unordered_map<std::string, std::string> m_ExpandedFolders;
 
 	CreateSceneAction m_OnCreateScene;
 	OpenSceneAction m_OnOpenScene;
@@ -80,6 +96,7 @@ private:
 
 	void RefreshFileTree();
 	void BuildFileTree(const std::filesystem::path& dir, std::vector<FileNode>& outNodes, int depth) const;
+	std::string ResolveNodePath(const std::string& path) const;   // 按规范化路径在缓存树中查找实际节点路径
 	void DrawFileNode(const FileNode& node);
 	void DrawTreeIcon(uint64_t textureId);   // 紧跟在 TreeNodeEx 之后调用:按当前 item rect 画 16×16 图标
 	void OpenSceneFromFile(const std::string& path);

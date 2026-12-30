@@ -15,7 +15,7 @@ namespace {
 }
 
 namespace Vulcanite {
-	VulkanTexture2D::VulkanTexture2D(const std::string& path) {
+	VulkanTexture2D::VulkanTexture2D(const std::string& path, TextureFilterMode filterMode) {
 		int texWidth, texHeight, texChannels;
 		stbi_uc* pixels = stbi_load(path.c_str(), &texWidth, &texHeight, &texChannels, STBI_rgb_alpha);
 		vk::DeviceSize imageSize = static_cast<vk::DeviceSize>(texWidth) * texHeight * 4;
@@ -62,15 +62,17 @@ namespace Vulcanite {
 
 		vk::PhysicalDeviceProperties properties = physicalDevice.getProperties();
 		vk::SamplerCreateInfo samplerInfo;
-		samplerInfo.magFilter = vk::Filter::eLinear;
-		samplerInfo.minFilter = vk::Filter::eLinear;
-		samplerInfo.mipmapMode = vk::SamplerMipmapMode::eLinear;
+		const bool nearest = (filterMode == TextureFilterMode::Nearest);
+		samplerInfo.magFilter = nearest ? vk::Filter::eNearest : vk::Filter::eLinear;
+		samplerInfo.minFilter = nearest ? vk::Filter::eNearest : vk::Filter::eLinear;
+		samplerInfo.mipmapMode = nearest ? vk::SamplerMipmapMode::eNearest : vk::SamplerMipmapMode::eLinear;
 		samplerInfo.addressModeU = vk::SamplerAddressMode::eRepeat;
 		samplerInfo.addressModeV = vk::SamplerAddressMode::eRepeat;
 		samplerInfo.addressModeW = vk::SamplerAddressMode::eRepeat;
 		samplerInfo.mipLodBias = 0.0f;
-		samplerInfo.anisotropyEnable = vk::True;
-		samplerInfo.maxAnisotropy = properties.limits.maxSamplerAnisotropy;
+		// 最近邻(像素风)不使用各向异性过滤;线性模式保持原有设置。
+		samplerInfo.anisotropyEnable = nearest ? vk::False : vk::True;
+		samplerInfo.maxAnisotropy = nearest ? 1.0f : properties.limits.maxSamplerAnisotropy;
 		samplerInfo.compareEnable = vk::False;
 		samplerInfo.compareOp = vk::CompareOp::eAlways;
 		m_TextureSampler = vk::raii::Sampler(device, samplerInfo);
@@ -82,6 +84,7 @@ namespace Vulcanite {
 		m_TextureSpec.Width = static_cast<uint32_t>(texWidth);
 		m_TextureSpec.Height = static_cast<uint32_t>(texHeight);
 		m_TextureSpec.Format = ImageFormat::RGBA8;      // 上传时统一转成了 RGBA8(stbi 的 STBI_rgb_alpha)
+		m_TextureSpec.FilterMode = filterMode;
 		m_RendererID = s_NextTextureId.fetch_add(1, std::memory_order_relaxed);
 		m_Width = static_cast<uint32_t>(texWidth);
 		m_Height = static_cast<uint32_t>(texHeight);

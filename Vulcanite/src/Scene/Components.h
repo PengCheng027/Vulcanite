@@ -10,6 +10,7 @@
 #include <glm/gtx/quaternion.hpp>
 
 #include "Core/UUID.h"
+#include "Core/TextureFilter.h"
 
 namespace Vulcanite {
 	// 节点的持久化类型(场景实例数据的一部分,实体通过 NodeComponent 携带)。
@@ -96,6 +97,9 @@ namespace Vulcanite {
 		// 用于图集/多帧贴图:只采样 [UVMin, UVMax] 范围内的子区域。
 		glm::vec2 UVMin = { 0.0f, 0.0f };
 		glm::vec2 UVMax = { 1.0f, 1.0f };
+
+		// 采样过滤(每个纹理独立):默认线性过滤;像素风资源可切到最近邻。
+		TextureFilterMode FilterMode = TextureFilterMode::Linear;
 
 		glm::vec2 lefUpCoord = { -1.0f,1.0f }, lefDownCoord = { -1.0f,-1.0f };
 		glm::vec2 rightUpCoord = { 1.0f,1.0f }, rightDownCoord = { 1.0f,-1.0f };

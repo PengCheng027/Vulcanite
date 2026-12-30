@@ -5,8 +5,10 @@
 
 #include <imgui.h>
 #include <imgui_internal.h>   // BeginViewportSideBar:顶部场景标签栏
+#include <ImGuizmo.h>         // BeginFrame + 操作轴拖动状态(撤销历史/快捷键协调)
 
 #include "Renderer/GraphicsContext.h"
+#include "Core/PathUtils.h"
 
 #include "Application.h"
 
@@ -16,7 +18,7 @@
 namespace {
 	std::string GetSceneTabTitle(const Vulcanite::Scene& scene) {
 		if (!scene.GetFilePath().empty()) {
-			const std::string stem = std::filesystem::path(scene.GetFilePath()).stem().string();
+			const std::string stem = Vulcanite::PathToUtf8(Vulcanite::PathFromUtf8(scene.GetFilePath()).stem());
 			if (!stem.empty()) {
 				return stem;
 			}
@@ -58,6 +60,10 @@ void EditorLayer::OnDetach() {
 }
 
 void EditorLayer::OnImGuiRender() {
+    // ImGuizmo 要求每帧在 ImGui::NewFrame 之后调用一次 BeginFrame;
+    // EditorLayer 是第一个绘制 UI 的层,放在这里最合适。
+    ImGuizmo::BeginFrame();
+
     if (ImGui::BeginMainMenuBar()) {
         if (ImGui::BeginMenu("文件")) {
             if (ImGui::MenuItem("保存场景", "Ctrl+S") && m_OnSaveScene) {
@@ -102,7 +108,8 @@ void EditorLayer::OnImGuiRender() {
     const ImGuiIO& io = ImGui::GetIO();
     const bool anyPopupOpen = ImGui::IsPopupOpen("",
         ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
-    const bool textOrPopupBlocked = io.WantTextInput || anyPopupOpen;
+    const bool gizmoUsing = ImGuizmo::IsUsingAny();
+    const bool textOrPopupBlocked = io.WantTextInput || anyPopupOpen || gizmoUsing;
     if (m_OnSaveScene && !textOrPopupBlocked
         && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S)) {
         m_OnSaveScene();
@@ -149,9 +156,11 @@ void EditorLayer::OnImGuiRender() {
     style.TabCloseButtonMinWidthUnselected = oldTabCloseUnselected;
 
     // 所有窗口绘制完成后,检测场景内容是否出现了尚未入历史的新版本。
-    // 拖动/输入期间 uiBusy 为 true,由 App 延迟到交互结束后合并成一步快照。
+    // 拖动/输入期间 uiBusy 为 true,由 App 延迟到交互结束后合并成一步快照;
+    // ImGuizmo 拖动操作轴时不经过 ImGui item active 状态,需要额外用 IsUsingAny() 合并为一步撤销。
+    // App 的帧末回调还会在这里检测编辑器会话(打开场景/选中实体/展开目录)变化并自动保存。
     if (m_History.Tick) {
-        m_History.Tick(ImGui::IsAnyItemActive());
+        m_History.Tick(ImGui::IsAnyItemActive() || ImGuizmo::IsUsingAny());
     }
 }
 
@@ -252,7 +261,31 @@ void EditorLayer::DrawSceneTabs() {
 		DrawCloseSceneConfirm();
 	}
 
+	// 退出确认框也画在这条 sidebar 窗口的 ID 栈里,保证 popup ID 跨帧一致。
+	DrawExitConfirm();
+
 	ImGui::End();
+}
+
+bool EditorLayer::HandleCloseRequest() {
+	if (m_ForceClose) {
+		return true;   // 用户已在确认框里选择"保存并退出"或"不保存退出"
+	}
+	if (m_Scenes == nullptr) {
+		return true;
+	}
+
+	for (const auto& scenePtr : m_Scenes->GetLoadedScenes()) {
+		if (scenePtr != nullptr && scenePtr->IsDirty()) {
+			if (!m_ShowExitConfirm) {
+				m_OpenExitModalRequested = true;
+				m_ExitError.clear();
+			}
+			m_ShowExitConfirm = true;
+			return false;   // 拦截关闭,等待用户决定
+		}
+	}
+	return true;
 }
 
 void EditorLayer::DrawCloseSceneConfirm() {
@@ -307,6 +340,99 @@ void EditorLayer::DrawCloseSceneConfirm() {
 	if (ImGui::Button("取消", ImVec2(120.0f, 0.0f))) {
 		m_PendingCloseScene = Vulcanite::UUID(0);
 		m_CloseSceneError.clear();
+		ImGui::CloseCurrentPopup();
+	}
+	ImGui::EndPopup();
+}
+
+void EditorLayer::DrawExitConfirm() {
+	static constexpr const char* kPopupId = "退出引擎##unsaved_scenes";
+
+	if (m_OpenExitModalRequested) {
+		m_OpenExitModalRequested = false;
+		ImGui::OpenPopup(kPopupId);
+	}
+	if (!m_ShowExitConfirm && !ImGui::IsPopupOpen(kPopupId)) {
+		return;
+	}
+
+	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+	if (!ImGui::BeginPopupModal(kPopupId, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+		return;
+	}
+
+	// 每次绘制时重新收集,列表始终反映当前最真实的未保存状态。
+	std::vector<const Vulcanite::Scene*> dirtyScenes;
+	if (m_Scenes != nullptr) {
+		for (const auto& scenePtr : m_Scenes->GetLoadedScenes()) {
+			if (scenePtr != nullptr && scenePtr->IsDirty()) {
+				dirtyScenes.push_back(scenePtr.get());
+			}
+		}
+	}
+
+	if (dirtyScenes.empty()) {
+		ImGui::TextUnformatted("当前没有未保存的场景。");
+	} else {
+		ImGui::Text("存在 %d 个尚未保存的场景:", static_cast<int>(dirtyScenes.size()));
+		ImGui::Spacing();
+		for (const Vulcanite::Scene* scene : dirtyScenes) {
+			const std::string title = GetSceneTabTitle(*scene);
+			ImGui::BulletText("%s", title.c_str());
+			if (ImGui::IsItemHovered()) {
+				ImGui::SetTooltip("%s",
+					scene->GetFilePath().empty() ? "(尚未保存到文件)" : scene->GetFilePath().c_str());
+			}
+		}
+		ImGui::Spacing();
+		ImGui::TextDisabled("不保存退出会丢失这些场景中尚未保存的修改。");
+	}
+
+	if (!m_ExitError.empty()) {
+		ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + 420.0f);
+		ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", m_ExitError.c_str());
+		ImGui::PopTextWrapPos();
+	}
+	ImGui::Separator();
+
+	if (ImGui::Button("保存并退出", ImVec2(120.0f, 0.0f))) {
+		bool allSaved = true;
+		std::vector<Vulcanite::UUID> dirtyIds;
+		if (m_Scenes != nullptr) {
+			for (const auto& scenePtr : m_Scenes->GetLoadedScenes()) {
+				if (scenePtr != nullptr && scenePtr->IsDirty()) {
+					dirtyIds.push_back(scenePtr->GetUUID());
+				}
+			}
+		}
+		for (const Vulcanite::UUID& sceneId : dirtyIds) {
+			if (!m_OnSaveSceneById || !m_OnSaveSceneById(sceneId)) {
+				allSaved = false;
+				break;
+			}
+		}
+		if (allSaved) {
+			m_ForceClose = true;
+			m_ShowExitConfirm = false;
+			m_ExitError.clear();
+			ImGui::CloseCurrentPopup();
+			Vulcanite::Application::Get().Close();
+		} else {
+			m_ExitError = "保存场景失败,请检查日志";
+		}
+	}
+	ImGui::SameLine();
+	if (ImGui::Button("不保存退出", ImVec2(120.0f, 0.0f))) {
+		m_ForceClose = true;
+		m_ShowExitConfirm = false;
+		m_ExitError.clear();
+		ImGui::CloseCurrentPopup();
+		Vulcanite::Application::Get().Close();
+	}
+	ImGui::SameLine();
+	if (ImGui::Button("取消", ImVec2(100.0f, 0.0f))) {
+		m_ShowExitConfirm = false;
+		m_ExitError.clear();
 		ImGui::CloseCurrentPopup();
 	}
 	ImGui::EndPopup();

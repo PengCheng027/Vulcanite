@@ -6,7 +6,10 @@
 #include <string>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
+#include "Core/PathUtils.h"
 #include "Core/VulLog.h"
 
 #include "EditorLayer.h"
@@ -24,6 +27,7 @@
 #include "Scene/SceneManager.h"
 #include "Scene/SceneSerializer.h"
 #include "SceneHistory.h"
+#include "EditorSession.h"
 #include "Core/EntryPoint.h"
 
 namespace {
@@ -37,17 +41,22 @@ namespace {
 		if (filePath.empty()) {
 			return {};
 		}
-		std::error_code ec;
-		std::filesystem::path normalized = std::filesystem::absolute(std::filesystem::path(filePath), ec);
-		if (ec) {
-			normalized = std::filesystem::path(filePath);
+		try {
+			const std::filesystem::path input = Vulcanite::PathFromUtf8(filePath);
+			std::error_code ec;
+			std::filesystem::path normalized = std::filesystem::absolute(input, ec);
+			if (ec) {
+				normalized = input;
+			}
+			normalized = normalized.lexically_normal();
+			const std::u8string utf8 = normalized.generic_u8string();
+			std::string key(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+			std::transform(key.begin(), key.end(), key.begin(),
+				[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			return key;
+		} catch (const std::exception&) {
+			return filePath;   // 非法路径编码:退化为原始字符串比较,不抛异常
 		}
-		normalized = normalized.lexically_normal();
-		const std::u8string utf8 = normalized.generic_u8string();
-		std::string key(reinterpret_cast<const char*>(utf8.data()), utf8.size());
-		std::transform(key.begin(), key.end(), key.begin(),
-			[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-		return key;
 	}
 
 	bool SameScenePath(const std::string& a, const std::string& b) {
@@ -104,20 +113,100 @@ class VulcanInutApp :public Vulcanite::Application {
 public:
 	VulcanInutApp(const Vulcanite::ApplicationSpecification& spec)
 		:Application(spec) {
-		// 场景数据由 SceneManager 拥有。启动时优先加载上次保存的默认场景文件;
-		// 首次运行(文件不存在)或加载失败时,回退到空的 Default 场景(给它同样的默认保存路径)。
-		std::error_code fsError;
-		Vulcanite::Scene* scene = nullptr;
-		if (std::filesystem::exists(kDefaultScenePath, fsError) && !fsError) {
-			scene = m_SceneManager.LoadScene(kDefaultScenePath);
+		// ===== 1) 读取上次编辑器会话(打开过的场景 / 正在编辑的对象 / FileManager 展开的文件夹)=====
+		EditorSessionState savedSession;
+		const bool hasSavedSession = EditorSession::Load(EditorSession::kDefaultPath, savedSession);
+		if (hasSavedSession) {
+			// 以读取到的规范化状态作为初始基线:状态没变时帧末自动保存不会重写文件。
+			m_LastEditorSessionJson = EditorSession::Serialize(savedSession);
+			VULCANITE_CORE_INFO("Editor session loaded: {0} scene(s), active='{1}', selected='{2}', {3} expanded folder(s)",
+				savedSession.OpenedScenes.size(), savedSession.ActiveScene, savedSession.SelectedEntity,
+				savedSession.ExpandedFolders.size());
 		}
-		if (scene == nullptr) {
-			Vulcanite::Scene& created = m_SceneManager.CreateScene("Default");
-			created.SetFilePath(kDefaultScenePath);
-			//PopulateDemoScene(created);
+
+		// ===== 2) 恢复上次打开的场景标签(顺序 = 标签顺序) =====
+		bool activeMatchedSaved = false;
+		bool activeIsRecreatedDefault = false;
+		Vulcanite::UUID recreatedDefaultSceneId(0);
+		if (hasSavedSession) {
+			for (const std::string& path : savedSession.OpenedScenes) {
+				std::error_code existsError;
+				if (!std::filesystem::exists(Vulcanite::PathFromUtf8(path), existsError) || existsError) {
+					// 尚未保存过的空 Default 占位场景没有磁盘文件:重建一个空 Default 标签,
+					// 让用户退出前打开的全部标签都能还原。其它缺失的场景文件仍跳过。
+					if (SameScenePath(path, kDefaultScenePath)) {
+						Vulcanite::Scene& recreated = m_SceneManager.CreateScene("Default");
+						recreated.SetFilePath(kDefaultScenePath);
+						recreatedDefaultSceneId = recreated.GetUUID();
+						VULCANITE_CORE_INFO("Editor session: recreated empty Default scene for unsaved placeholder");
+						continue;
+					}
+					VULCANITE_CORE_WARN("Editor session: scene file no longer exists, skipped: {0}", path);
+					continue;
+				}
+				LoadSceneFromFile(path);   // 损坏/加载失败由内部记录日志并跳过,不影响其它场景
+			}
+
+			if (!savedSession.ActiveScene.empty()) {
+				for (const auto& scenePtr : m_SceneManager.GetLoadedScenes()) {
+					if (scenePtr != nullptr && SameScenePath(scenePtr->GetFilePath(), savedSession.ActiveScene)) {
+						m_SceneManager.SetActiveScene(scenePtr->GetUUID());
+						activeMatchedSaved = true;
+						activeIsRecreatedDefault = (scenePtr->GetUUID() == recreatedDefaultSceneId);
+						break;
+					}
+				}
+			}
+			// 上次活动场景缺失时,回退到第一个成功恢复的场景。
+			if (!activeMatchedSaved && !m_SceneManager.GetLoadedScenes().empty()) {
+				if (Vulcanite::Scene* firstScene = m_SceneManager.GetLoadedScenes().front().get()) {
+					m_SceneManager.SetActiveScene(firstScene->GetUUID());
+				}
+			}
 		}
-		if (Vulcanite::Scene* startupScene = m_SceneManager.GetActiveScene()) {
-			ResetSceneHistory(*startupScene);
+
+		// ===== 3) 首次启动 / 无会话 / 会话中的场景全部失效:沿用原来的默认场景启动流程 =====
+		if (m_SceneManager.GetLoadedScenes().empty()) {
+			std::error_code fsError;
+			Vulcanite::Scene* scene = nullptr;
+			if (std::filesystem::exists(Vulcanite::PathFromUtf8(kDefaultScenePath), fsError) && !fsError) {
+				scene = m_SceneManager.LoadScene(kDefaultScenePath);
+			}
+			if (scene == nullptr) {
+				Vulcanite::Scene& created = m_SceneManager.CreateScene("Default");
+				created.SetFilePath(kDefaultScenePath);
+				//PopulateDemoScene(created);
+			}
+		}
+
+		// 启动时加载的每个场景都从干净历史开始。
+		for (const auto& scenePtr : m_SceneManager.GetLoadedScenes()) {
+			if (scenePtr != nullptr) {
+				ResetSceneHistory(*scenePtr);
+			}
+		}
+
+		// ===== 4) 恢复上次选中的实体(场景重载后 entt handle 会变,用稳定 UUID 找回) =====
+		SelectedEntity = entt::null;
+		if (hasSavedSession && activeMatchedSaved && !activeIsRecreatedDefault && !savedSession.SelectedEntity.empty()) {
+			const Vulcanite::UUID selectedId = Vulcanite::UUID::FromString(savedSession.SelectedEntity);
+			Vulcanite::Scene* activeScene = m_SceneManager.GetActiveScene();
+			if (selectedId != Vulcanite::UUID(0) && activeScene != nullptr) {
+				auto& registry = activeScene->GetRegistry();
+				auto view = registry.view<Vulcanite::IDComponent>();
+				bool found = false;
+				for (entt::entity handle : view) {
+					if (view.get<Vulcanite::IDComponent>(handle).ID == selectedId) {
+						SelectedEntity = handle;
+						found = true;
+						break;
+					}
+				}
+				if (!found) {
+					VULCANITE_CORE_WARN("Editor session: selected entity '{0}' no longer exists in '{1}'",
+						savedSession.SelectedEntity, activeScene->GetFilePath());
+				}
+			}
 		}
 
 		// ===== 集中管理所有编辑器窗口:所有权在这里,EditorLayer 只按顺序调用 DrawWindowList() =====
@@ -134,17 +223,29 @@ public:
 
 		m_Windows.push_back(std::make_unique<HierarchyWindow>(m_SceneManager, m_NodeLibrary, *createNodeWindowPtr));
 		m_Windows.push_back(std::make_unique<InspectorWindow>(m_SceneManager, m_NodeLibrary));
-		m_Windows.push_back(std::make_unique<FileManagerWindow>("",
+		auto fileManager = std::make_unique<FileManagerWindow>("",
 			[this](const std::string& directory, const std::string& name, std::string& outPath, std::string& error) {
 				return CreateProjectScene(directory, name, outPath, error);
 			},
 			[this](const std::string& path) { return LoadSceneFromFile(path); },
-			[this](const std::string& path, std::string& error) { return DeleteProjectScene(path, error); }));
+			[this](const std::string& path, std::string& error) { return DeleteProjectScene(path, error); });
+		m_FileManager = fileManager.get();
+		if (hasSavedSession) {
+			// 恢复 FileManager 上次展开的文件夹与选中项(不存在的路径会被忽略)。
+			m_FileManager->RestoreExpandedFolders(savedSession.ExpandedFolders);
+			m_FileManager->RestoreSelectedPath(savedSession.FileManagerSelectedPath);
+			VULCANITE_CORE_INFO("Editor session restored: {0} scene(s), active='{1}', selected entity={2}, {3} expanded folder(s)",
+				m_SceneManager.GetLoadedScenes().size(),
+				m_SceneManager.GetActiveScene() != nullptr ? m_SceneManager.GetActiveScene()->GetFilePath() : std::string(),
+				SelectedEntity != entt::null ? "restored" : "none",
+				m_FileManager->GetExpandedFolders().size());
+		}
+		m_Windows.push_back(std::move(fileManager));
 		m_Windows.push_back(std::move(createNodeWindow));
 
 		// 文件菜单只保留「保存场景」;场景标签栏负责切换/关闭打开的多个场景;
 		// 撤销/重做历史由 App 按场景 UUID 分别持有。
-		PushLayer(new EditorLayer(m_Windows, m_SceneManager,
+		auto* editorLayer = new EditorLayer(m_Windows, m_SceneManager,
 			[this]() { SaveActiveScene(); },
 			[this](Vulcanite::UUID id) { return SaveSceneByUuid(id); },
 			[this](Vulcanite::UUID id) { CloseSceneByUuid(id); },
@@ -153,13 +254,95 @@ public:
 				[this]() { return RedoActiveScene(); },
 				[this]() { return CanUndoActiveScene(); },
 				[this]() { return CanRedoActiveScene(); },
-				[this](bool uiBusy) { TickSceneHistories(uiBusy); },
-			}));
+				[this](bool uiBusy) {
+					TickSceneHistories(uiBusy);
+					TickEditorSession();   // 会话状态(标签/选中/展开目录)变化时自动落盘
+				},
+			});
+		PushLayer(editorLayer);
+		// 统一拦截所有退出入口(窗口关闭按钮 / Alt+F4 / 文件菜单退出):
+		// 存在未保存场景时由 EditorLayer 弹出确认框,返回 false 暂不退出。
+		SetCloseRequestHandler([editorLayer]() { return editorLayer->HandleCloseRequest(); });
 		// RenderLayer 只持 Manager 指针,每帧用 GetActiveScene() 取当前场景(以后切换场景自动生效)
 		PushLayer(new RenderLayer(m_SceneManager));
 	}
 
+	~VulcanInutApp() override {
+		// 兜底:退出流程结束后再同步一次会话(正常运行期间帧末已自动保存)。
+		TickEditorSession();
+	}
+
 private:
+	// ===== 编辑器会话持久化 =====
+	EditorSessionState BuildEditorSessionState() {
+		EditorSessionState state;
+
+		// 打开的场景:保持标签顺序,统一成绝对路径并去重。
+		std::unordered_set<std::string> seenScenes;
+		for (const auto& scenePtr : m_SceneManager.GetLoadedScenes()) {
+			if (scenePtr == nullptr) {
+				continue;
+			}
+			const std::string normalized = EditorSession::NormalizePath(scenePtr->GetFilePath());
+			if (normalized.empty() || !seenScenes.insert(normalized).second) {
+				continue;
+			}
+			state.OpenedScenes.push_back(normalized);
+		}
+
+		// 当前活动场景与其中选中的实体(按 UUID 保存,跨重启映射回新的 entt handle)。
+		if (Vulcanite::Scene* activeScene = m_SceneManager.GetActiveScene()) {
+			state.ActiveScene = EditorSession::NormalizePath(activeScene->GetFilePath());
+			auto& registry = activeScene->GetRegistry();
+			if (SelectedEntity != entt::null && registry.valid(SelectedEntity)
+				&& registry.all_of<Vulcanite::IDComponent>(SelectedEntity)) {
+				state.SelectedEntity = registry.get<Vulcanite::IDComponent>(SelectedEntity).ID.ToString();
+			}
+		}
+
+		// FileManager 展开的文件夹与选中项。
+		if (m_FileManager != nullptr) {
+			for (const std::string& folder : m_FileManager->GetExpandedFolders()) {
+				const std::string normalized = EditorSession::NormalizePath(folder);
+				if (!normalized.empty()) {
+					state.ExpandedFolders.push_back(normalized);
+				}
+			}
+			std::sort(state.ExpandedFolders.begin(), state.ExpandedFolders.end());
+			state.ExpandedFolders.erase(
+				std::unique(state.ExpandedFolders.begin(), state.ExpandedFolders.end()),
+				state.ExpandedFolders.end());
+			state.FileManagerSelectedPath = EditorSession::NormalizePath(m_FileManager->GetSelectedPath());
+		}
+
+		return state;
+	}
+
+	// 每帧 UI 绘制结束后由 EditorLayer 的帧末回调调用:只有会话内容变化时才写盘。
+	void TickEditorSession() {
+		if (m_FileManager == nullptr) {
+			return;
+		}
+
+		const EditorSessionState state = BuildEditorSessionState();
+		const std::string text = EditorSession::Serialize(state);
+		if (text == m_LastEditorSessionJson) {
+			return;
+		}
+		if (!EditorSession::Save(EditorSession::kDefaultPath, state)) {
+			if (!m_SessionSaveErrorLogged) {
+				m_SessionSaveErrorLogged = true;
+				VULCANITE_CORE_ERROR("Editor session: failed to save '{0}'", EditorSession::kDefaultPath);
+			}
+			return;
+		}
+		m_SessionSaveErrorLogged = false;
+		m_LastEditorSessionJson = text;
+		VULCANITE_CORE_INFO("Editor session saved: {0} ({1} scene(s), active='{2}', selected='{3}', {4} expanded folder(s))",
+			EditorSession::kDefaultPath, state.OpenedScenes.size(), state.ActiveScene, state.SelectedEntity,
+			state.ExpandedFolders.size());
+	}
+
 	// ===== 每场景独立的撤销/重做历史 =====
 	SceneHistory& EnsureSceneHistory(Vulcanite::Scene& scene) {
 		const std::string key = scene.GetUUID().ToString();
@@ -386,13 +569,13 @@ private:
 	bool CreateProjectScene(const std::string& directory, const std::string& sceneName,
 		std::string& outPath, std::string& error) {
 		std::error_code ec;
-		const std::filesystem::path dir(directory);
+		const std::filesystem::path dir = Vulcanite::PathFromUtf8(directory);
 		if (directory.empty() || !std::filesystem::is_directory(dir, ec) || ec) {
 			error = "目标文件夹不存在";
 			return false;
 		}
 
-		const std::filesystem::path target = dir / (sceneName + ".vucs");
+		const std::filesystem::path target = dir / Vulcanite::PathFromUtf8(sceneName + ".vucs");
 		if (std::filesystem::exists(target, ec) && !ec) {
 			error = "同名场景文件已存在: " + sceneName + ".vucs";
 			return false;
@@ -400,7 +583,7 @@ private:
 
 		Vulcanite::Scene scene(sceneName);
 		Vulcanite::SceneSerializer serializer(scene);
-		const std::string targetPath = target.string();
+		const std::string targetPath = Vulcanite::PathToUtf8(target);
 		if (!serializer.Serialize(targetPath)) {
 			error = "写入场景文件失败";
 			return false;
@@ -427,7 +610,7 @@ private:
 		}
 
 		std::error_code ec;
-		const bool removed = std::filesystem::remove(std::filesystem::path(path), ec);
+		const bool removed = std::filesystem::remove(Vulcanite::PathFromUtf8(path), ec);
 		if (ec) {
 			error = "删除场景文件失败: " + ec.message();
 			return false;
@@ -447,6 +630,9 @@ private:
 	Vulcanite::SceneManager m_SceneManager;
 	std::unordered_map<std::string, SceneHistory> m_SceneHistories;   // key = Scene UUID 字符串,每场景独立
 	NodeLibrary m_NodeLibrary;    // 节点类型登记表(每种类型一个 Node 原型;图标纹理随原型加载)
+	FileManagerWindow* m_FileManager = nullptr;   // 指向 m_Windows 中的 FileManager(不拥有)
+	std::string m_LastEditorSessionJson;          // 最近一次读取/成功保存的会话文本,用于避免重复写盘
+	bool m_SessionSaveErrorLogged = false;
 	EditorWindowList m_Windows;   // App 集中拥有:ViewPort / Hierarchy / Inspector ...
 };
 

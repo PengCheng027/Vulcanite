@@ -21,23 +21,37 @@ RenderLayer::~RenderLayer() {
 
 }
 
-Vulcanite::Ref<Vulcanite::Material> RenderLayer::GetTextureMaterial(const std::string& texturePath) {
+namespace {
+	// 同一路径可能同时被 Linear 与 Nearest 两种采样方式使用;缓存 key 必须带上过滤模式。
+	std::string MakeTextureMaterialKey(const std::string& texturePath, Vulcanite::TextureFilterMode filterMode) {
+		std::string key;
+		key.reserve(texturePath.size() + 2);
+		key.push_back(filterMode == Vulcanite::TextureFilterMode::Nearest ? 'N' : 'L');
+		key += texturePath;
+		return key;
+	}
+}
+
+Vulcanite::Ref<Vulcanite::Material> RenderLayer::GetTextureMaterial(const std::string& texturePath,
+	Vulcanite::TextureFilterMode filterMode) {
 	using namespace Vulcanite;
-	auto existing = m_TextureMaterials.find(texturePath);
+	const std::string cacheKey = MakeTextureMaterialKey(texturePath, filterMode);
+	auto existing = m_TextureMaterials.find(cacheKey);
 	if (existing != m_TextureMaterials.end()) {
 		return existing->second;
 	}
 
 	Ref<Material> material = nullptr;
 	if (m_TexturePipeline != nullptr) {
-		Ref<Texture2D> texture = Texture2D::Create(texturePath);
+		Ref<Texture2D> texture = Texture2D::Create(texturePath, filterMode);
 		if (texture != nullptr && texture->IsLoaded()) {
-			material = Material::Create("SpriteTexture: " + texturePath);
+			material = Material::Create(std::string("SpriteTexture: ") + texturePath
+				+ (filterMode == TextureFilterMode::Nearest ? " [Nearest]" : " [Linear]"));
 			material->SetTexture(0, texture);
 		}
 	}
 	// 加载失败也写入缓存(nullptr):避免文件不存在时每帧重复解码、刷错误日志。
-	m_TextureMaterials.emplace(texturePath, material);
+	m_TextureMaterials.emplace(cacheKey, material);
 	return material;
 }
 
@@ -106,6 +120,8 @@ void RenderLayer::OnDetach() {
 void RenderLayer::OnUpdate(Vulcanite::Timestep ts) {
 	using namespace Vulcanite;
 	m_CameraController.OnResize(ViewPortWidth, ViewPortHeight);
+	ViewPortViewMatrix = m_CameraController.GetCamera().GetViewMatrix();
+	ViewPortProjectionMatrix = m_CameraController.GetCamera().GetProjectionMatrix();
 
 	const float zoom = m_CameraController.GetZoomLevel();
 	const glm::vec3 camPos = m_CameraController.GetCamera().GetPosition();
@@ -144,7 +160,7 @@ void RenderLayer::OnUpdate(Vulcanite::Timestep ts) {
 			const auto* texture = registry.try_get<Texture2DComponent>(handle);
 			Ref<Material> textureMaterial = nullptr;
 			if (m_TexturePipeline != nullptr && texture != nullptr && !texture->TextureFilePath.empty()) {
-				textureMaterial = GetTextureMaterial(texture->TextureFilePath);
+				textureMaterial = GetTextureMaterial(texture->TextureFilePath, texture->FilterMode);
 			}
 
 			if (textureMaterial != nullptr && texture != nullptr) {

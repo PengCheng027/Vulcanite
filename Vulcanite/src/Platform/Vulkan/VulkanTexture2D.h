@@ -7,7 +7,7 @@
 namespace Vulcanite {
 	class VulkanTexture2D :public Texture2D {
 	public:
-		VulkanTexture2D(const std::string& path);
+		VulkanTexture2D(const std::string& path, TextureFilterMode filterMode = TextureFilterMode::Linear);
 		VulkanTexture2D(const TextureSpecification& textureSpec);
 
 		~VulkanTexture2D();

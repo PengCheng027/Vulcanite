@@ -9,6 +9,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "Core/PathUtils.h"
+#include "Core/TextureFilter.h"
 #include "Core/VulLog.h"
 #include "Scene/Components.h"
 #include "Scene/Entity.h"
@@ -139,6 +141,7 @@ namespace Vulcanite {
 					if (!texture.TextureFilePath.empty()) {
 						entityJson["texture2D"] = {
 							{ "path", texture.TextureFilePath },
+							{ "filter", TextureFilterModeToString(texture.FilterMode) },
 							{ "uvMin", Vec2ToJson(texture.UVMin) },
 							{ "uvMax", Vec2ToJson(texture.UVMax) },
 						};
@@ -286,6 +289,19 @@ namespace Vulcanite {
 							}
 							texture.TextureFilePath = f->get<std::string>();
 						}
+						// filter 是后加的可选字段:旧场景没有该字段时保持默认 Linear,
+						// 与改动前的采样效果一致;新保存的场景会显式写入 "linear" / "nearest"。
+						if (auto f = it->find("filter"); f != it->end()) {
+							if (!f->is_string()) {
+								throw std::runtime_error("texture2D 'filter' is not a string");
+							}
+							const std::string filterText = f->get<std::string>();
+							TextureFilterMode filterMode = TextureFilterMode::Linear;
+							if (!TextureFilterModeFromString(filterText, filterMode)) {
+								throw std::runtime_error("unsupported texture2D filter: " + filterText);
+							}
+							texture.FilterMode = filterMode;
+						}
 						if (auto f = it->find("uvMin"); f != it->end()) {
 							texture.UVMin = Vec2FromJson(*f);
 						}
@@ -335,7 +351,7 @@ namespace Vulcanite {
 			return false;
 		}
 
-		std::ofstream out(filePath, std::ios::binary | std::ios::trunc);
+		std::ofstream out(Vulcanite::PathFromUtf8(filePath), std::ios::binary | std::ios::trunc);
 		if (!out.is_open()) {
 			VULCANITE_CORE_ERROR("SceneSerializer: cannot open file for writing: {0}", filePath);
 			return false;
@@ -361,7 +377,7 @@ namespace Vulcanite {
 			return false;
 		}
 
-		std::ifstream in(filePath, std::ios::binary);
+		std::ifstream in(Vulcanite::PathFromUtf8(filePath), std::ios::binary);
 		if (!in.is_open()) {
 			VULCANITE_CORE_ERROR("SceneSerializer: cannot open scene file: {0}", filePath);
 			return false;

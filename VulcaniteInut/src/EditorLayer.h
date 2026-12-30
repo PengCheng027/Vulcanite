@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include <glm/glm.hpp>
+
 #include "Core/Layer.h"
 
 #include "Scene/SceneManager.h"
@@ -21,10 +23,16 @@ inline float ViewPortWidth = 16;
 inline float ViewPortHeight = 9;
 inline bool ViewPortHovered = false;
 
+// 编辑器 ViewPort 当前帧使用的相机矩阵(由 RenderLayer 每帧渲染前写入):
+// ViewPort 里的 ImGuizmo 操作轴用同一份视图/投影矩阵做屏幕投影,保证和离屏渲染结果对齐。
+inline glm::mat4 ViewPortViewMatrix{ 1.0f };
+inline glm::mat4 ViewPortProjectionMatrix{ 1.0f };
+
 // 当前选中的实体(GPU 拾取 / Hierarchy 点击写入,Inspector 读取;RenderLayer 用它画选中覆盖)
 inline entt::entity SelectedEntity = entt::null;
 
 // 撤销/重做由 VulcanInutApp 注入(每个场景独立历史);EditorLayer 只负责菜单、快捷键和帧末提交检测。
+// Tick 在所有 UI 绘制完成后调用:App 用它提交历史快照,并自动保存编辑器会话(标签/选中/展开目录)。
 struct EditorHistoryActions {
 	std::function<bool()> Undo;
 	std::function<bool()> Redo;
@@ -50,10 +58,15 @@ public:
 	void OnDetach() override;
 	void OnImGuiRender() override;
 
+	// 由 Application 的关闭请求拦截回调调用。
+	// 返回 true:允许退出;返回 false:已弹出未保存场景确认框,暂不退出。
+	bool HandleCloseRequest();
+
 private:
 	// 顶部场景标签栏(Godot 风格:多场景同时打开、dirty 标记、关闭按钮)
 	void DrawSceneTabs();
 	void DrawCloseSceneConfirm();
+	void DrawExitConfirm();
 
 	MenuAction m_OnSaveScene;
 	SceneSaveAction m_OnSaveSceneById;
@@ -64,6 +77,12 @@ private:
 	Vulcanite::UUID m_PendingCloseScene = Vulcanite::UUID(0);   // 待确认关闭的 dirty 场景
 	Vulcanite::UUID m_LastActiveSceneInTabBar = Vulcanite::UUID(0);
 	std::string m_CloseSceneError;
+
+	// 退出引擎时"存在尚未保存的场景"确认框
+	bool m_ShowExitConfirm = false;
+	bool m_OpenExitModalRequested = false;
+	bool m_ForceClose = false;          // 用户已确认保存退出/不保存退出,第二次关闭请求直接放行
+	std::string m_ExitError;
 
 	// 由窗口(GraphicsContext)持有;窗口在 Application 的成员析构顺序里晚于 LayerStack,
 	// 所以本层 OnDetach 执行时它仍然有效。

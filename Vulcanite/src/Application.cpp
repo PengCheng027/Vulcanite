@@ -30,6 +30,9 @@ namespace Vulcanite {
 	}
 
 	Application:: ~Application() {
+		// 层即将销毁,先断开可能引用层内对象的关闭请求回调,避免退出阶段悬空调用。
+		m_CloseRequestHandler = nullptr;
+
 		// 1) 先让所有层 OnDetach 并销毁。
 		//    必须在 s_Instance 清空、窗口/渲染器销毁之前做:
 		//    层的 OnDetach 里可能还要用 Application::Get() / GetWindow() / GraphicsContext。
@@ -88,7 +91,14 @@ namespace Vulcanite {
 	}
 
 	bool Application::OnWindowClosed(WindowCloseEvent& e) {
-		m_Running = false;
+		RequestClose();
 		return true;
+	}
+
+	void Application::RequestClose() {
+		if (m_CloseRequestHandler && !m_CloseRequestHandler()) {
+			return;   // 关闭请求被拦截(例如用户在未保存场景确认框里选择了取消)
+		}
+		m_Running = false;
 	}
 }

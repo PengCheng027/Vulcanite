@@ -4,6 +4,7 @@
 
 #include <imgui.h>
 
+#include "Core/PathUtils.h"
 #include "Scene/Components.h"
 #include "Window/EditorDragDrop.h"
 
@@ -20,7 +21,7 @@ namespace {
 		}
 
 		const std::filesystem::path relative = std::filesystem::relative(
-			std::filesystem::path(droppedPath), workingDir, ec);
+			Vulcanite::PathFromUtf8(droppedPath), workingDir, ec);
 		if (ec || relative.empty()) {
 			return droppedPath;
 		}
@@ -29,7 +30,7 @@ namespace {
 				return droppedPath;
 			}
 		}
-		return relative.generic_string();
+		return Vulcanite::PathToGenericUtf8(relative);
 	}
 
 	const ImVec4 kUvLabelColor(0.72f, 0.80f, 0.90f, 1.0f);
@@ -106,6 +107,28 @@ namespace {
 		return changed;
 	}
 
+	// 纹理采样过滤:每个纹理独立选择线性/最近邻。像素风图片切到"最近邻"后放大保持清晰像素块。
+	bool DrawTextureFilterEditor(Vulcanite::Texture2DComponent& texture) {
+		bool changed = false;
+		ImGui::PushID("texture2d_filter");
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextColored(kUvLabelColor, "采样方式");
+		ImGui::SameLine();
+		int filterIndex = (texture.FilterMode == Vulcanite::TextureFilterMode::Nearest) ? 1 : 0;
+		ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+		if (ImGui::Combo("##filter_mode", &filterIndex, "线性过滤（平滑）\0最近邻（像素风）\0")) {
+			texture.FilterMode = (filterIndex == 1)
+				? Vulcanite::TextureFilterMode::Nearest
+				: Vulcanite::TextureFilterMode::Linear;
+			changed = true;
+		}
+		if (ImGui::IsItemHovered()) {
+			ImGui::SetTooltip("线性过滤:放大时平滑混合相邻像素,适合照片/平滑插画\n最近邻:放大时保留清晰像素块,适合像素风图片");
+		}
+		ImGui::PopID();
+		return changed;
+	}
+
 	// Texture 2D 资源区域:整块区域都是图片文件的拖放目标。
 	bool DrawTexture2DDropTarget(Vulcanite::Texture2DComponent& texture) {
 		bool changed = false;
@@ -145,7 +168,7 @@ namespace {
 
 		std::string label = texture.TextureFilePath.empty()
 			? std::string("拖放图片到此处")
-			: std::filesystem::path(texture.TextureFilePath).filename().string();
+			: Vulcanite::PathToUtf8(Vulcanite::PathFromUtf8(texture.TextureFilePath).filename());
 		if (label.empty()) {
 			label = texture.TextureFilePath;
 		}
@@ -236,12 +259,14 @@ bool Sprite2DNode::DrawInspectors(Vulcanite::Scene& scene, Vulcanite::Entity ent
 			if (ImGui::SmallButton("清除纹理")) {
 				texture->TextureFilePath.clear();
 				ResetTextureUVRect(*texture);
+				texture->FilterMode = Vulcanite::TextureFilterMode::Linear;
 				changed = true;
 			}
 			ImGui::SameLine();
 			if (ImGui::SmallButton("重置 UV")) {
 				changed |= ResetTextureUVRect(*texture);
 			}
+			changed |= DrawTextureFilterEditor(*texture);
 			changed |= DrawUVRegionEditor(*texture);
 		}
 	}

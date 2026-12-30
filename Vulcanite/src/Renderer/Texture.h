@@ -2,6 +2,7 @@
 #include <string>
 
 #include "Core/Base.h"
+#include "Core/TextureFilter.h"
 
 namespace Vulcanite {
 	enum class ImageFormat {
@@ -17,6 +18,7 @@ namespace Vulcanite {
 		uint32_t Height = 1;
 		ImageFormat Format = ImageFormat::RGBA8;
 		bool GenerateMips = true;
+		TextureFilterMode FilterMode = TextureFilterMode::Linear;
 	};
 
 	class Texture {
@@ -42,6 +44,8 @@ namespace Vulcanite {
 
 	class Texture2D :public Texture {
 	public:
-		static Ref<Texture2D> Create(const std::string& path);
+		// filterMode 默认 Linear,保持旧调用与旧资源的采样行为不变;
+		// 像素风纹理可传入 Nearest 得到清晰的最近邻采样。
+		static Ref<Texture2D> Create(const std::string& path, TextureFilterMode filterMode = TextureFilterMode::Linear);
 	};
 }

@@ -310,9 +310,27 @@ endif()
 source_group(TREE ${CMAKE_SOURCE_DIR}/VulcaniteInut/src PREFIX "Source Files" FILES ${VULCANITE_INUT_CPP})
 source_group(TREE ${CMAKE_SOURCE_DIR}/VulcaniteInut/src PREFIX "Header Files" FILES ${VULCANITE_INUT_HPP})
 
+# ===== ImGuizmo (vendored, MIT): ViewPort 变换 Gizmo =====
+set(IMGUIZMO_DIR ${CMAKE_SOURCE_DIR}/Vendor/ImGuizmo)
+set(IMGUIZMO_SOURCES
+    ${IMGUIZMO_DIR}/ImGuizmo.cpp
+    ${IMGUIZMO_DIR}/ImGuizmo.h
+)
+if(EXISTS ${IMGUIZMO_DIR}/ImGuizmo.cpp)
+    message(STATUS "ImGuizmo: ${IMGUIZMO_DIR}")
+    source_group(TREE ${IMGUIZMO_DIR} PREFIX "Vendor/ImGuizmo" FILES ${IMGUIZMO_SOURCES})
+    if(MSVC)
+        # 第三方代码不参与本项目的警告要求
+        set_source_files_properties(${IMGUIZMO_DIR}/ImGuizmo.cpp PROPERTIES COMPILE_OPTIONS "/W0")
+    endif()
+else()
+    message(WARNING "未找到 Vendor/ImGuizmo,ViewPort 变换 Gizmo 将无法编译")
+endif()
+
 add_executable(VulcaniteInut
     ${VULCANITE_INUT_CPP}
     ${VULCANITE_INUT_HPP}
+    ${IMGUIZMO_SOURCES}
 )
 
 target_link_libraries(VulcaniteInut PRIVATE Vulcanite)
@@ -321,6 +339,7 @@ target_link_libraries(VulcaniteInut PRIVATE Vulcanite)
 # (带引号的 include 先相对“当前文件所在目录”找,所以子文件夹里的 .cpp 直接写 "Window/EditorWindow.h"
 #  是找不到的;加上 src 作为 include 根之后就能解析)
 target_include_directories(VulcaniteInut PRIVATE ${CMAKE_SOURCE_DIR}/VulcaniteInut/src)
+target_include_directories(VulcaniteInut PRIVATE ${IMGUIZMO_DIR})
 
 # 先编译着色器,再复制资产(与 SandBox 逻辑保持一致,保证 exe 可独立运行)
 if(TARGET CompileShaders)

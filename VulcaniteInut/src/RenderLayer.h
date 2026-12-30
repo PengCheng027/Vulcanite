@@ -4,6 +4,7 @@
 #include <unordered_map>
 
 #include "Core/Layer.h"
+#include "Core/TextureFilter.h"
 
 #include "Scene/SceneManager.h"
 
@@ -30,10 +31,13 @@ private:
 
 	// 精灵纹理管线(shader_texture + set 1 纹理采样),开启 Alpha 混合以支持 PNG 透明区域
 	Vulcanite::Ref<Vulcanite::Pipeline> m_TexturePipeline;
-	// 纹理路径 → 材质缓存(材质同时持有 Texture2D);nullptr 表示该路径加载失败,不再逐帧重试
+	// 纹理(路径 + 过滤模式) → 材质缓存(材质同时持有带对应 VkSampler 的 Texture2D);
+	// nullptr 表示该组合加载失败,不再逐帧重试。
+	// 同一路径的 Linear / Nearest 需要分别缓存,否则会复用错误的采样器。
 	std::unordered_map<std::string, Vulcanite::Ref<Vulcanite::Material>> m_TextureMaterials;
 
-	Vulcanite::Ref<Vulcanite::Material> GetTextureMaterial(const std::string& texturePath);
+	Vulcanite::Ref<Vulcanite::Material> GetTextureMaterial(const std::string& texturePath,
+		Vulcanite::TextureFilterMode filterMode);
 
 	Vulcanite::SceneManager* m_Scenes = nullptr;
 };

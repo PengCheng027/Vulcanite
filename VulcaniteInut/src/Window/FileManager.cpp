@@ -9,18 +9,17 @@
 #include <imgui.h>
 
 #include "Application.h"
+#include "Core/PathUtils.h"
 #include "Core/VulLog.h"
 #include "Renderer/GraphicsContext.h"
 #include "Window/EditorDragDrop.h"
 #include "Window/FileManager.h"
 
 namespace {
-	// std::filesystem::path::u8string() 在 C++20 返回 std::u8string;这里转成
-	// ImGui 需要的 UTF-8 std::string(Windows 下中文路径不会按本地代码页乱码)。
-	std::string PathToUtf8(const std::filesystem::path& path) {
-		const std::u8string utf8 = path.u8string();
-		return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
-	}
+	// 项目内路径字符串统一为 UTF-8;与 std::filesystem::path 互转统一走 Core/PathUtils.h,
+	// 避免 Windows 下按系统 ACP(GBK)解释中文路径导致乱码或异常。
+	using Vulcanite::PathFromUtf8;
+	using Vulcanite::PathToUtf8;
 
 	// FileManager 中允许显示的资源类型:扩展名(全部小写,含点)→ 文件行左侧图标类别。
 	// 以后要新增可浏览的资源类型(模型、字体等)只需往这个清单里加扩展名并指定图标;
@@ -125,13 +124,17 @@ namespace {
 		if (pathText.empty()) {
 			return {};
 		}
-		std::error_code ec;
-		std::filesystem::path path = std::filesystem::absolute(std::filesystem::path(pathText), ec);
-		if (ec) {
-			path = std::filesystem::path(pathText);
+		try {
+			std::error_code ec;
+			std::filesystem::path path = std::filesystem::absolute(PathFromUtf8(pathText), ec);
+			if (ec) {
+				path = PathFromUtf8(pathText);
+			}
+			const std::u8string utf8 = path.lexically_normal().generic_u8string();
+			return ToLowerAscii(std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size()));
+		} catch (const std::exception&) {
+			return ToLowerAscii(pathText);   // 非法路径编码:退化为原始字符串比较,不抛异常
 		}
-		const std::u8string utf8 = path.lexically_normal().generic_u8string();
-		return ToLowerAscii(std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size()));
 	}
 
 	// node 是 target 本身或其祖先目录 → 新建场景后需要把该 node 展开。
@@ -161,7 +164,7 @@ FileManagerWindow::FileManagerWindow(const std::string& workDir,
 		m_RootPath = std::filesystem::current_path(ec);
 		m_WorkDir = ec ? std::string() : PathToUtf8(m_RootPath);
 	} else {
-		m_RootPath = std::filesystem::path(workDir);
+		m_RootPath = PathFromUtf8(workDir);
 		m_WorkDir = workDir;
 	}
 
@@ -283,6 +286,57 @@ void FileManagerWindow::BuildFileTree(const std::filesystem::path& dir, std::vec
 	});
 }
 
+std::string FileManagerWindow::ResolveNodePath(const std::string& path) const {
+	const std::string target = NormalizePathForCompare(path);
+	if (target.empty()) {
+		return {};
+	}
+
+	std::vector<const FileNode*> pending;
+	pending.reserve(m_RootNodes.size());
+	for (const FileNode& node : m_RootNodes) {
+		pending.push_back(&node);
+	}
+	while (!pending.empty()) {
+		const FileNode* node = pending.back();
+		pending.pop_back();
+		if (NormalizePathForCompare(node->Path) == target) {
+			return node->Path;
+		}
+		for (const FileNode& child : node->Children) {
+			pending.push_back(&child);
+		}
+	}
+	return {};
+}
+
+std::vector<std::string> FileManagerWindow::GetExpandedFolders() const {
+	std::vector<std::string> folders;
+	folders.reserve(m_ExpandedFolders.size());
+	for (const auto& entry : m_ExpandedFolders) {
+		folders.push_back(entry.second);
+	}
+	return folders;
+}
+
+void FileManagerWindow::RestoreExpandedFolders(const std::vector<std::string>& folderPaths) {
+	m_ExpandedFolders.clear();
+	for (const std::string& folderPath : folderPaths) {
+		if (folderPath.empty()) {
+			continue;
+		}
+		std::error_code ec;
+		if (!std::filesystem::is_directory(PathFromUtf8(folderPath), ec) || ec) {
+			continue;   // 场景/目录已不存在:直接忽略,不影响其余恢复项
+		}
+		m_ExpandedFolders[NormalizePathForCompare(folderPath)] = folderPath;
+	}
+}
+
+void FileManagerWindow::RestoreSelectedPath(const std::string& path) {
+	m_SelectedPath = ResolveNodePath(path);
+}
+
 void FileManagerWindow::DrawTreeIcon(uint64_t textureId) {
 	if (textureId == 0) {
 		return;
@@ -307,19 +361,38 @@ void FileManagerWindow::DrawFileNode(const FileNode& node) {
 	const bool selected = (m_SelectedPath == node.Path);
 
 	if (node.IsDirectory) {
-		// 不设置 DefaultOpen:启动时文件树只显示工作路径第一层,所有文件夹默认折叠;
-		// 子节点只在用户点击箭头展开(open == true)后才递归绘制。
+		// 展开状态由 m_ExpandedFolders 显式控制(启动时从上次会话恢复):
+		// 默认只看工作路径第一层;用户点击箭头或会话恢复后才递归绘制子节点。
 		ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth;
 		if (selected) {
 			flags |= ImGuiTreeNodeFlags_Selected;
 		}
 		// 新建场景后展开其父目录以及该目录的所有祖先,让新文件出现在列表里。
-		if (!m_RevealDirectory.empty() && IsSameOrAncestorDirectory(node.Path, m_RevealDirectory)) {
-			ImGui::SetNextItemOpen(true);
-		}
+		const std::string folderKey = NormalizePathForCompare(node.Path);
+		const bool revealFolder = !m_RevealDirectory.empty()
+			&& IsSameOrAncestorDirectory(node.Path, m_RevealDirectory);
+		const bool expanded = revealFolder || m_ExpandedFolders.find(folderKey) != m_ExpandedFolders.end();
+		ImGui::SetNextItemOpen(expanded, ImGuiCond_Always);
 
 		// 标签前留 5 个空格给图标;箭头由 TreeNodeEx 自动绘制。
+		const ImVec2 cursorBeforeNode = ImGui::GetCursorScreenPos();
 		const bool open = ImGui::TreeNodeEx("##folder", flags, "     %s", node.Name.c_str());
+		// TreeNodeEx 在窗口被裁剪(SkipItems)时会直接返回 false 且不推进光标;此时
+		// LastItemData 还是上一个控件的状态,不能拿来判断本节点的开合切换。
+		const bool nodeSubmitted = ImGui::GetCursorScreenPos().y != cursorBeforeNode.y;
+
+		// 新建场景后的自动展开要写回显式状态,下一帧 m_RevealDirectory 清空后仍保持展开。
+		if (revealFolder) {
+			m_ExpandedFolders[folderKey] = node.Path;
+		}
+		// 只在用户真正切换了节点开合状态时更新;被滚动/裁剪隐藏的节点保留原有展开状态。
+		if (nodeSubmitted && ImGui::IsItemToggledOpen()) {
+			if (open) {
+				m_ExpandedFolders[folderKey] = node.Path;
+			} else {
+				m_ExpandedFolders.erase(folderKey);
+			}
+		}
 
 		// 图标画在标签文字前的空格区域里(16×16 Aseprite 单色纹理)
 		DrawTreeIcon(m_FolderIconTextureId);
@@ -371,7 +444,7 @@ void FileManagerWindow::DrawFileNode(const FileNode& node) {
 					OpenSceneFromFile(node.Path);
 				}
 				if (ImGui::MenuItem("新建场景")) {
-					RequestCreateScene(PathToUtf8(std::filesystem::path(node.Path).parent_path()));
+					RequestCreateScene(PathToUtf8(PathFromUtf8(node.Path).parent_path()));
 				}
 				ImGui::Separator();
 				if (ImGui::MenuItem("删除场景")) {
@@ -403,7 +476,7 @@ void FileManagerWindow::DrawFileNode(const FileNode& node) {
 
 void FileManagerWindow::OpenSceneFromFile(const std::string& path) {
 	m_SelectedPath = path;
-	const std::string displayName = PathToUtf8(std::filesystem::path(path).filename());
+	const std::string displayName = PathToUtf8(PathFromUtf8(path).filename());
 	if (!m_OnOpenScene) {
 		m_StatusMessage = "未设置打开场景的回调";
 		m_StatusIsError = true;
@@ -498,7 +571,7 @@ void FileManagerWindow::DrawNewScenePopup() {
 				m_NewSceneError.clear();
 				m_FocusNewSceneInput = false;
 				m_NewSceneSelectAllFrames = 0;
-				m_RevealDirectory = PathToUtf8(std::filesystem::path(outPath).parent_path());
+				m_RevealDirectory = PathToUtf8(PathFromUtf8(outPath).parent_path());
 				RefreshFileTree();
 				m_SelectedPath = outPath;
 				m_StatusMessage = "已创建场景: " + normalizedName + ".vucs";
@@ -560,7 +633,7 @@ void FileManagerWindow::DrawDeleteScenePopup() {
 					m_SelectedPath.clear();
 				}
 				RefreshFileTree();
-				m_StatusMessage = "已删除场景: " + PathToUtf8(std::filesystem::path(deletedPath).filename());
+				m_StatusMessage = "已删除场景: " + PathToUtf8(PathFromUtf8(deletedPath).filename());
 				m_StatusIsError = false;
 				ImGui::CloseCurrentPopup();
 			} else {
