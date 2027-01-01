@@ -31,6 +31,12 @@ inline glm::mat4 ViewPortProjectionMatrix{ 1.0f };
 // 当前选中的实体(GPU 拾取 / Hierarchy 点击写入,Inspector 读取;RenderLayer 用它画选中覆盖)
 inline entt::entity SelectedEntity = entt::null;
 
+// Inspector 的「打开纹理区域选择窗口」按钮写入;EditorLayer 在绘制窗口前处理并打开 TextureRegionWindow。
+inline bool RequestOpenTextureRegionWindow = false;
+
+// Inspector 的「打开帧编辑窗口」按钮写入;EditorLayer 在绘制窗口前处理并打开 AnimationEditorWindow。
+inline bool RequestOpenAnimationEditorWindow = false;
+
 // 撤销/重做由 VulcanInutApp 注入(每个场景独立历史);EditorLayer 只负责菜单、快捷键和帧末提交检测。
 // Tick 在所有 UI 绘制完成后调用:App 用它提交历史快照,并自动保存编辑器会话(标签/选中/展开目录)。
 struct EditorHistoryActions {

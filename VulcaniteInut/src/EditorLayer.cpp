@@ -14,6 +14,8 @@
 
 #include "EditorLayer.h"
 #include "Window/EditorWindow.h"
+#include "Window/TextureRegion.h"
+#include "Window/AnimationEditor.h"
 
 namespace {
 	std::string GetSceneTabTitle(const Vulcanite::Scene& scene) {
@@ -140,6 +142,31 @@ void EditorLayer::OnImGuiRender() {
     style.TabCloseButtonMinWidthUnselected = FLT_MAX;
 
     ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport(), ImGuiDockNodeFlags_None);
+
+    // Sprite Inspector 里点了「打开纹理区域选择窗口」:在绘制窗口之前打开对应窗口(本帧即可显示)。
+    if (RequestOpenTextureRegionWindow) {
+        RequestOpenTextureRegionWindow = false;
+        if (m_Windows != nullptr) {
+            for (auto& window : *m_Windows) {
+                if (auto* textureRegionWindow = dynamic_cast<TextureRegionWindow*>(window.get())) {
+                    textureRegionWindow->Open();
+                    break;
+                }
+            }
+        }
+    }
+    // AnimationPlayer Inspector 里点了「打开帧编辑窗口」:同样在绘制窗口前打开。
+    if (RequestOpenAnimationEditorWindow) {
+        RequestOpenAnimationEditorWindow = false;
+        if (m_Windows != nullptr) {
+            for (auto& window : *m_Windows) {
+                if (auto* animationEditorWindow = dynamic_cast<AnimationEditorWindow*>(window.get())) {
+                    animationEditorWindow->Open();
+                    break;
+                }
+            }
+        }
+    }
 
     // 编辑器窗口的绘制已经各自搬进 Window/ 下的类;
     // VulcanInutApp 统一创建并持有 m_Windows,这里只负责按顺序逐个绘制。

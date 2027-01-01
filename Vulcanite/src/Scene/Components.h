@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 // glm/gtx/quaternion.hpp 属于实验性扩展,需要先定义 GLM_ENABLE_EXPERIMENTAL
 #include <glm/glm.hpp>
@@ -18,7 +19,8 @@ namespace Vulcanite {
 		None = 0,
 		Empty = 1,
 		Camera2D = 2,
-		Sprite2D = 3
+		Sprite2D = 3,
+		AnimationPlayer = 4
 	};
 
 	// 实体的节点类型:NodeLibrary 用它查回对应的 Node 原型(Inspector / 图标 / 删除都走它)。
@@ -109,11 +111,42 @@ namespace Vulcanite {
 		Texture2DComponent(const Texture2DComponent&) = default;
 	};
 
+	// 自定义帧序列中的一帧:每帧可独立指定纹理与采样区域。
+	// TexturePath 为空表示使用 AnimationPlayer 节点自身 Texture 2D 的纹理;
+	// UVMin / UVMax 表示在这张纹理上截取的区域(整张图片 = (0,0)-(1,1))。
+	struct AnimationFrame {
+		std::string TexturePath;
+		glm::vec2 UVMin = { 0.0f, 0.0f };
+		glm::vec2 UVMax = { 1.0f, 1.0f };
+	};
+
+	// 精灵表动画播放器(挂在 AnimationPlayer 节点上)。
+	// 播放时不会改写 Texture2DComponent 的 UV,而是在渲染时按网格计算当前帧 UV;
+	// 因此动画推进不会标脏场景、不会进入撤销历史。
+	struct AnimationPlayerComponent {
+		int Columns = 4;            // 精灵表列数(帧按行优先排列:左上 → 右,再到下一行)
+		int Rows = 4;               // 精灵表行数
+		int StartFrame = 0;         // 起始帧(从 0 开始、行优先)
+		int FrameCount = 16;        // 从 StartFrame 起连续播放的帧数,不超过 Columns*Rows - StartFrame
+		float FramesPerSecond = 8.0f;
+		bool Loop = true;
+
+		// 自定义帧序列(可选):非空时优先于上面的精灵表网格,每帧可用自己的纹理与 UV 区域;
+		// 为空时保持旧的精灵表网格播放方式(Columns/Rows/StartFrame/FrameCount)。
+		// 帧数由本列表长度决定;可任意增删/排序。
+		std::vector<AnimationFrame> Frames;
+
+		// ===== 运行时状态(不写入场景 JSON)=====
+		bool Playing = true;        // 播放/暂停;场景加载时默认播放
+		float PlaybackTime = 0.0f;  // 当前累计播放时间(秒)
+	};
+
 	template<typename... Component>
 	struct ComponentGroup {
 
 	};
 
 	using AllComponents =
-		ComponentGroup<TransformComponent, SpriteRendererComponent, CameraComponent, Texture2DComponent>;
+		ComponentGroup<TransformComponent, SpriteRendererComponent, CameraComponent, Texture2DComponent,
+			AnimationPlayerComponent>;
 }

@@ -1,3 +1,4 @@
+#include "Node/AnimationPlayerNode.h"
 #include "Node/Camera2DNode.h"
 #include "Node/EmptyNode.h"
 #include "Node/NodeLibrary.h"
@@ -9,6 +10,7 @@ NodeLibrary::NodeLibrary() {
 	m_NodeTypes.emplace_back(std::make_unique<EmptyNode>());
 	m_NodeTypes.emplace_back(std::make_unique<Sprite2DNode>());
 	m_NodeTypes.emplace_back(std::make_unique<Camera2DNode>());
+	m_NodeTypes.emplace_back(std::make_unique<AnimationPlayerNode>());
 }
 
 NodeLibrary::~NodeLibrary() = default;

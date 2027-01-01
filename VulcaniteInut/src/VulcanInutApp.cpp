@@ -21,6 +21,8 @@
 #include "Window/Inspector.h"
 #include "Window/ViewPort.h"
 #include "Window/FileManager.h"
+#include "Window/TextureRegion.h"
+#include "Window/AnimationEditor.h"
 
 #include "Scene/Components.h"
 #include "Scene/Entity.h"
@@ -241,6 +243,10 @@ public:
 				m_FileManager->GetExpandedFolders().size());
 		}
 		m_Windows.push_back(std::move(fileManager));
+		// 纹理区域选择窗口:默认关闭,由 Inspector 的按钮或「窗口」菜单打开;跟随当前选中实体。
+		m_Windows.push_back(std::make_unique<TextureRegionWindow>(m_SceneManager));
+		// 动画帧编辑窗口:默认关闭,由 AnimationPlayer Inspector 的按钮或「窗口」菜单打开;跟随当前选中的 AnimationPlayer。
+		m_Windows.push_back(std::make_unique<AnimationEditorWindow>(m_SceneManager));
 		m_Windows.push_back(std::move(createNodeWindow));
 
 		// 文件菜单只保留「保存场景」;场景标签栏负责切换/关闭打开的多个场景;

@@ -5,6 +5,7 @@
 
 #include "Scene/Components.h"
 #include "Scene/Entity.h"
+#include "Scene/AnimationPlayer.h"
 
 #include "Application.h"
 
@@ -151,6 +152,13 @@ void RenderLayer::OnUpdate(Vulcanite::Timestep ts) {
 	Scene* scene = m_Scenes->GetActiveScene();
 	if (scene != nullptr) {
 		auto& registry = scene->GetRegistry();
+
+		// 先推进当前场景里的精灵表动画(只改运行时 PlaybackTime/Playing,不标脏、不写回 UV)。
+		auto animationView = registry.view<AnimationPlayerComponent>();
+		for (entt::entity handle : animationView) {
+			Animation::Update(animationView.get<AnimationPlayerComponent>(handle), ts.GetSeconds());
+		}
+
 		for (entt::entity handle : scene->BuildRenderQueue()) {
 			Entity entity(handle, scene);
 			auto& transform = entity.GetComponent<TransformComponent>();
@@ -158,16 +166,34 @@ void RenderLayer::OnUpdate(Vulcanite::Timestep ts) {
 
 			// 有有效纹理时走纹理管线(纹理按原色显示);否则回退到 SpriteRenderer 的纯色方块。
 			const auto* texture = registry.try_get<Texture2DComponent>(handle);
+			const auto* animation = registry.try_get<AnimationPlayerComponent>(handle);
+
+			// 解析本帧实际使用的纹理与 UV:
+			//  - 普通 Sprite2D:Texture 2D 组件自带的纹理/UV;
+			//  - AnimationPlayer 网格模式:节点纹理 + 当前格子的 UV;
+			//  - AnimationPlayer 自定义帧序列:当前帧的纹理(空则回退节点纹理)+ 该帧 UV。
+			std::string drawTexturePath = texture != nullptr ? texture->TextureFilePath : std::string();
+			TextureFilterMode drawFilterMode = texture != nullptr ? texture->FilterMode : TextureFilterMode::Linear;
+			glm::vec2 uvMin = texture != nullptr ? texture->UVMin : glm::vec2(0.0f, 0.0f);
+			glm::vec2 uvMax = texture != nullptr ? texture->UVMax : glm::vec2(1.0f, 1.0f);
+			if (animation != nullptr) {
+				if (const AnimationFrame* frame = Animation::CurrentFrame(*animation)) {
+					if (!frame->TexturePath.empty()) {
+						drawTexturePath = frame->TexturePath;
+					}
+				}
+				Animation::GetCurrentUV(*animation, uvMin, uvMax);
+			}
 			Ref<Material> textureMaterial = nullptr;
-			if (m_TexturePipeline != nullptr && texture != nullptr && !texture->TextureFilePath.empty()) {
-				textureMaterial = GetTextureMaterial(texture->TextureFilePath, texture->FilterMode);
+			if (m_TexturePipeline != nullptr && !drawTexturePath.empty()) {
+				textureMaterial = GetTextureMaterial(drawTexturePath, drawFilterMode);
 			}
 
-			if (textureMaterial != nullptr && texture != nullptr) {
+			if (textureMaterial != nullptr) {
 				Renderer2D::SetQuadPipeline(m_TexturePipeline);
 				Renderer2D::SetQuadMaterial(textureMaterial);
 				Renderer2D::DrawQuadTexture({ 0.0f, 0.0f, 0.0f }, transform.GetTransform(),
-					texture->UVMin, texture->UVMax);
+					uvMin, uvMax);
 			} else {
 				// 切回默认纯色管线前先把材质清掉,否则命令会带着材质进入没有 set 1 的管线。
 				Renderer2D::SetQuadMaterial(nullptr);

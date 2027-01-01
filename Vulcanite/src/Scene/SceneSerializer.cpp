@@ -6,12 +6,14 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
 #include "Core/PathUtils.h"
 #include "Core/TextureFilter.h"
 #include "Core/VulLog.h"
+#include "Scene/AnimationPlayer.h"
 #include "Scene/Components.h"
 #include "Scene/Entity.h"
 #include "Scene/Scene.h"
@@ -70,6 +72,7 @@ namespace Vulcanite {
 			case NodeType::Empty:    return "Empty";
 			case NodeType::Camera2D: return "Camera2D";
 			case NodeType::Sprite2D: return "Sprite2D";
+			case NodeType::AnimationPlayer: return "AnimationPlayer";
 			default:                 return nullptr;
 			}
 		}
@@ -79,6 +82,7 @@ namespace Vulcanite {
 			if (text == "Empty") return NodeType::Empty;
 			if (text == "Camera2D") return NodeType::Camera2D;
 			if (text == "Sprite2D") return NodeType::Sprite2D;
+			if (text == "AnimationPlayer") return NodeType::AnimationPlayer;
 			return std::nullopt;
 		}
 
@@ -146,6 +150,32 @@ namespace Vulcanite {
 							{ "uvMax", Vec2ToJson(texture.UVMax) },
 						};
 					}
+				}
+				if (registry.all_of<AnimationPlayerComponent>(handle)) {
+					const auto& anim = registry.get<AnimationPlayerComponent>(handle);
+					// 只保存配置;Playing / PlaybackTime 是运行时状态,不写入场景/快照。
+					// 自定义帧序列模式下 frameCount 写出实际帧数;未使用自定义帧时保持旧网格字段。
+					json animationJson = {
+						{ "columns", anim.Columns },
+						{ "rows", anim.Rows },
+						{ "startFrame", anim.StartFrame },
+						{ "frameCount", anim.Frames.empty() ? anim.FrameCount : static_cast<int>(anim.Frames.size()) },
+						{ "fps", ToJsonNumber(anim.FramesPerSecond) },
+						{ "loop", anim.Loop },
+					};
+					// 自定义帧序列:每帧独立保存纹理路径与 UV 区域;为空时不写 frames,读取时按精灵表网格播放。
+					if (!anim.Frames.empty()) {
+						json framesJson = json::array();
+						for (const auto& frame : anim.Frames) {
+							framesJson.push_back({
+								{ "texture", frame.TexturePath },
+								{ "uvMin", Vec2ToJson(frame.UVMin) },
+								{ "uvMax", Vec2ToJson(frame.UVMax) },
+							});
+						}
+						animationJson["frames"] = std::move(framesJson);
+					}
+					entityJson["animationPlayer"] = std::move(animationJson);
 				}
 				if (registry.all_of<CameraComponent>(handle)) {
 					const auto& camera = registry.get<CameraComponent>(handle);
@@ -317,9 +347,54 @@ namespace Vulcanite {
 						}
 					}
 
+					if (auto it = entityJson.find("animationPlayer"); it != entityJson.end()) {
+						if (!it->is_object()) {
+							throw std::runtime_error("entity 'animationPlayer' is not an object");
+						}
+						auto& anim = entity.AddComponent<AnimationPlayerComponent>();
+						anim.Columns = it->value("columns", anim.Columns);
+						anim.Rows = it->value("rows", anim.Rows);
+						anim.StartFrame = it->value("startFrame", anim.StartFrame);
+						anim.FrameCount = it->value("frameCount", anim.FrameCount);
+						anim.FramesPerSecond = it->value("fps", anim.FramesPerSecond);
+						anim.Loop = it->value("loop", anim.Loop);
+						if (auto framesIt = it->find("frames"); framesIt != it->end()) {
+							if (!framesIt->is_array()) {
+								throw std::runtime_error("animationPlayer 'frames' is not an array");
+							}
+							std::vector<AnimationFrame> frames;
+							frames.reserve(framesIt->size());
+							for (const auto& frameJson : *framesIt) {
+								if (!frameJson.is_object()) {
+									throw std::runtime_error("animationPlayer 'frames' entry is not an object");
+								}
+								AnimationFrame frame;
+								if (auto f = frameJson.find("texture"); f != frameJson.end()) {
+									if (!f->is_string()) {
+										throw std::runtime_error("animationPlayer frame 'texture' is not a string");
+									}
+									frame.TexturePath = f->get<std::string>();
+								}
+								if (auto f = frameJson.find("uvMin"); f != frameJson.end()) {
+									frame.UVMin = Vec2FromJson(*f);
+								}
+								if (auto f = frameJson.find("uvMax"); f != frameJson.end()) {
+									frame.UVMax = Vec2FromJson(*f);
+								}
+								frames.push_back(std::move(frame));
+							}
+							anim.Frames = std::move(frames);
+						}
+						anim.Playing = true;
+						anim.PlaybackTime = 0.0f;
+						Animation::Normalize(anim);
+					}
+
 					// 旧版场景的 Sprite2D 没有 texture2D 字段:加载时自动补一个空纹理组件,
 					// 使旧场景里的精灵也能直接在 Inspector 中拖入纹理。
-					if (entityNodeType == NodeType::Sprite2D && !hasTextureComponent) {
+					// AnimationPlayer 同样需要 Texture2D 组件来在 Inspector 里拖入精灵表。
+					if ((entityNodeType == NodeType::Sprite2D || entityNodeType == NodeType::AnimationPlayer)
+						&& !hasTextureComponent) {
 						entity.AddComponent<Texture2DComponent>();
 					}
 				}
